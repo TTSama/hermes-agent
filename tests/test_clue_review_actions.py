@@ -149,3 +149,39 @@ def test_coverage_rendering_declares_window_counts_and_lanes(tmp_path: Path) -> 
         "lanes": ["realtime", "search"],
         "claim": "query-driven coverage",
     }
+
+
+def test_observe_message_advances_lane_checkpoint_with_dedup(tmp_path: Path) -> None:
+    store = ClueStore(tmp_path / "clues.db")
+    message = {
+        "message_id": "om_runtime_1",
+        "chat_id": "oc_project",
+        "thread_id": None,
+        "text": "请跟进这个事项",
+    }
+
+    first = store.observe_message(
+        message,
+        lane="realtime",
+        window="2026-08-13",
+        cursor="delivery-1",
+        source_time="2026-08-13T08:00:00Z",
+    )
+    replay = store.observe_message(
+        message,
+        lane="realtime",
+        window="2026-08-13",
+        cursor="delivery-2",
+        source_time="2026-08-13T08:00:00Z",
+    )
+
+    assert first.clue is not None and first.duplicate is False
+    assert replay.clue is not None and replay.duplicate is True
+    coverage = store.coverage("realtime", "2026-08-13")
+    assert coverage == {
+        "lane": "realtime",
+        "window": "2026-08-13",
+        "last_cursor": "delivery-2",
+        "message_count": 1,
+        "clue_count": 1,
+    }

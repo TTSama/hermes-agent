@@ -268,6 +268,68 @@ class TestNonApprovalCardAction:
         assert "/card button" in event.text
 
 
+class TestPersonalWorkOSCardAction:
+    """Personal Work OS callbacks bypass the agent and refresh the same card."""
+
+    def test_schedules_deterministic_callback_instead_of_agent_route(
+        self, _patch_callback_card_types
+    ):
+        adapter = _make_adapter()
+        adapter._loop = MagicMock()
+        adapter._loop.is_closed = MagicMock(return_value=False)
+        data = _make_card_action_data(
+            {
+                "work_os_action": "done",
+                "work_item_id": "wi_123",
+            },
+            token="tok_work_os",
+        )
+
+        with (
+            patch.object(adapter, "_handle_work_os_card_action_event", new_callable=AsyncMock) as mock_work_os,
+            patch.object(adapter, "_handle_card_action_event", new_callable=AsyncMock) as mock_generic,
+            patch("asyncio.run_coroutine_threadsafe", side_effect=_close_submitted_coro),
+        ):
+            response = adapter._on_card_action_trigger(data)
+
+        assert response is not None
+        mock_work_os.assert_called_once_with(data)
+        mock_generic.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_applies_action_and_updates_original_card(self):
+        adapter = _make_adapter()
+        adapter._allowed_group_users = {"ou_user1"}
+        data = _make_card_action_data(
+            {
+                "work_os_action": "ignore",
+                "work_item_id": "wi_123",
+            },
+            token="tok_work_os_update",
+        )
+        refreshed_card = {"schema": "2.0", "body": {"elements": []}}
+
+        with (
+            patch.object(
+                adapter,
+                "_run_work_os_card_action",
+                new_callable=AsyncMock,
+                return_value={"ok": True, "card": refreshed_card},
+            ) as mock_run,
+            patch.object(
+                adapter,
+                "_update_card_with_callback_token",
+                new_callable=AsyncMock,
+            ) as mock_update,
+            patch.object(adapter, "_handle_card_action_event", new_callable=AsyncMock) as mock_generic,
+        ):
+            await adapter._handle_work_os_card_action_event(data)
+
+        mock_run.assert_awaited_once()
+        mock_update.assert_awaited_once_with("tok_work_os_update", refreshed_card)
+        mock_generic.assert_not_awaited()
+
+
 # ===========================================================================
 # _on_card_action_trigger — inline card response for approval actions
 # ===========================================================================
@@ -445,5 +507,4 @@ class TestResolveUpdatePrompt:
 
         assert (tmp_path / ".hermes" / ".update_response").read_text() == "y"
         assert 1 not in adapter._update_prompt_state
-
 

@@ -106,3 +106,38 @@ def test_message_without_work_signal_is_no_clue() -> None:
     message = _message(slots=None)
 
     assert extract_clue(message) is None
+
+
+def test_raw_work_message_is_classified_without_persisting_message_text() -> None:
+    raw = {
+        "message_id": "om_raw_1",
+        "chat_id": "oc_project",
+        "thread_id": None,
+        "text": "请修复当前阻断问题，优先处理",
+    }
+
+    draft = extract_clue(raw)
+
+    assert draft is not None
+    assert draft.action is ClueAction.FIX
+    assert draft.status.value == "blocked"
+    assert draft.priority.value == "high"
+    assert draft.requires_confirmation is True
+    serialized = draft.model_dump_json()
+    assert "请修复当前阻断问题" not in serialized
+    assert draft.project is None and draft.object_ref is None
+
+
+def test_raw_classification_accepts_structured_source_actor() -> None:
+    clue = extract_clue(
+        {
+            "message_id": "om_actor",
+            "chat_id": "oc_actor",
+            "thread_id": None,
+            "actor": "ou_actor",
+            "text": "请跟进发布计划",
+        }
+    )
+
+    assert clue is not None
+    assert clue.actor == "ou_actor"

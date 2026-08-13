@@ -240,6 +240,11 @@ class TestFeishuAdapterMessaging(unittest.TestCase):
                       "FeishuWSClient must receive extra_ua_tags for group @mention delivery")
         self.assertEqual(call_kwargs["extra_ua_tags"], ["channel"],
                          "extra_ua_tags must be ['channel'] to enable group event routing")
+        self.assertEqual(
+            call_kwargs["log_level"],
+            "WARNING",
+            "FeishuWSClient must not log credential-bearing WebSocket URLs at INFO",
+        )
 
 
     @patch.dict(os.environ, {}, clear=True)

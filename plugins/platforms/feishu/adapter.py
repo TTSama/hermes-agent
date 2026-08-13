@@ -58,12 +58,14 @@ import logging
 import mimetypes
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional, Sequence
@@ -255,6 +257,7 @@ _APPROVAL_LABEL_MAP: Dict[str, str] = {
     "always": "Approved permanently",
     "deny": "Denied",
 }
+_WORK_OS_ACTIONS = frozenset({"start", "task", "snooze", "ignore", "done", "refresh"})
 
 
 async def _read_limited_feishu_webhook_body(request: Any, max_bytes: int) -> bytes:
@@ -436,6 +439,7 @@ class FeishuAdapterSettings:
     group_rules: Dict[str, FeishuGroupRule] = field(default_factory=dict)
     allow_bots: str = "none"  # "none" | "mentions" | "all"
     require_mention: bool = True
+    personal_clues_enabled: bool = False
 
 
 @dataclass
@@ -1539,6 +1543,7 @@ class FeishuAdapter(BasePlatformAdapter):
         # Feishu reaction deletion requires the opaque reaction_id returned
         # by create, so we cache it per message_id.
         self._pending_processing_reactions: "OrderedDict[str, str]" = OrderedDict()
+        self._personal_clue_store: Optional[Any] = None
         self._load_seen_message_ids()
 
     @staticmethod
@@ -1641,6 +1646,7 @@ class FeishuAdapter(BasePlatformAdapter):
             require_mention=_to_boolean(
                 extra.get("require_mention", os.getenv("FEISHU_REQUIRE_MENTION", "true"))
             ),
+            personal_clues_enabled=_to_boolean(extra.get("personal_clues_enabled", False)),
         )
 
     def _apply_settings(self, settings: FeishuAdapterSettings) -> None:
@@ -1673,6 +1679,7 @@ class FeishuAdapter(BasePlatformAdapter):
         self._ws_ping_timeout = settings.ws_ping_timeout
         self._allow_bots = settings.allow_bots
         self._require_mention = settings.require_mention
+        self._personal_clues_enabled = settings.personal_clues_enabled
 
     def _build_event_handler(self) -> Any:
         if EventDispatcherHandler is None:
@@ -2714,6 +2721,10 @@ class FeishuAdapter(BasePlatformAdapter):
             action_value.get("hermes_update_prompt_action")
             if isinstance(action_value, dict) else None
         )
+        work_os_action = (
+            action_value.get("work_os_action")
+            if isinstance(action_value, dict) else None
+        )
 
         if hermes_action:
             return self._handle_approval_card_action(event=event, action_value=action_value, loop=loop)
@@ -2723,6 +2734,9 @@ class FeishuAdapter(BasePlatformAdapter):
                 action_value=action_value,
                 loop=loop,
             )
+        if work_os_action:
+            self._submit_on_loop(loop, self._handle_work_os_card_action_event(data))
+            return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
 
         self._submit_on_loop(loop, self._handle_card_action_event(data))
         if P2CardActionTriggerResponse is None:
@@ -3090,6 +3104,159 @@ class FeishuAdapter(BasePlatformAdapter):
         logger.info("[Feishu] Routing card action %r from %s in %s as synthetic command", action_tag, open_id, chat_id)
         await self._handle_message_with_guards(synthetic_event)
 
+    async def _handle_work_os_card_action_event(self, data: Any) -> None:
+        """Apply Personal Work OS actions without sending them through the LLM.
+
+        Feishu acknowledges the callback immediately. The deterministic local
+        handler then returns a complete replacement Card 2 payload, which is
+        written back to the original card with the short-lived callback token.
+        """
+        event = getattr(data, "event", None)
+        token = str(getattr(event, "token", "") or "")
+        if not token:
+            logger.warning("[Feishu] Work OS card action is missing its callback token")
+            return
+        if self._is_card_action_duplicate(token):
+            logger.debug("[Feishu] Dropping duplicate Work OS card action token")
+            return
+
+        context = getattr(event, "context", None)
+        chat_id = str(getattr(context, "open_chat_id", "") or "")
+        operator = getattr(event, "operator", None)
+        open_id = str(getattr(operator, "open_id", "") or "")
+        action = getattr(event, "action", None)
+        action_value = getattr(action, "value", {}) or {}
+        work_action = str(action_value.get("work_os_action") or "") if isinstance(action_value, dict) else ""
+        item_id = str(action_value.get("work_item_id") or "") if isinstance(action_value, dict) else ""
+
+        if not chat_id or not open_id:
+            logger.warning("[Feishu] Work OS card action is missing chat or operator identity")
+            return
+        if work_action not in _WORK_OS_ACTIONS or (work_action != "refresh" and not item_id):
+            logger.warning("[Feishu] Rejecting invalid Work OS card action %r", work_action)
+            return
+        sender_id = SimpleNamespace(
+            open_id=open_id,
+            user_id=str(getattr(operator, "user_id", "") or ""),
+            union_id=str(getattr(operator, "union_id", "") or ""),
+        )
+        if not self._allow_group_message(sender_id, chat_id, is_bot=False):
+            logger.warning("[Feishu] Unauthorized Work OS card click by %s", open_id)
+            return
+
+        state_applied = False
+        try:
+            payload = await self._run_work_os_card_action(action_value, chat_id)
+            card = payload.get("card") if isinstance(payload, dict) else None
+            if not isinstance(card, dict):
+                raise RuntimeError("Personal Work OS handler did not return a replacement card")
+            state_applied = True
+            try:
+                await self._update_card_with_callback_token(token, card)
+            except Exception:
+                logger.warning(
+                    "[Feishu] Work OS state changed but callback-card update failed; posting refreshed card",
+                    exc_info=True,
+                )
+                response = await self._feishu_send_with_retry(
+                    chat_id=chat_id,
+                    msg_type="interactive",
+                    payload=json.dumps(card, ensure_ascii=False),
+                    reply_to=None,
+                    metadata=None,
+                )
+                if not self._response_succeeded(response):
+                    raise RuntimeError("Personal Work OS fallback card send failed")
+            logger.info("[Feishu] Work OS action %s applied for item %s", work_action, item_id or "<inbox>")
+        except Exception:
+            logger.exception("[Feishu] Personal Work OS card action failed")
+            try:
+                notice = (
+                    "工作状态已更新，但卡片刷新失败；下一次同步会恢复最新显示。"
+                    if state_applied
+                    else "工作收件箱操作失败，状态未更新，请稍后重试。"
+                )
+                await self.send(chat_id, notice)
+            except Exception:
+                logger.debug("[Feishu] Failed to send Work OS callback error notice", exc_info=True)
+
+    async def _run_work_os_card_action(
+        self, action_value: Dict[str, Any], chat_id: str,
+    ) -> Dict[str, Any]:
+        return await self._run_blocking(self._run_work_os_card_action_sync, action_value, chat_id)
+
+    def _run_work_os_card_action_sync(
+        self, action_value: Dict[str, Any], chat_id: str,
+    ) -> Dict[str, Any]:
+        handler_override = str((self.config.extra or {}).get("work_os_handler") or "").strip()
+        handler = (
+            Path(handler_override).expanduser()
+            if handler_override
+            else get_hermes_home() / "skills" / "personal-work-os" / "scripts" / "work_os.py"
+        )
+        if not handler.is_file():
+            raise RuntimeError(f"Personal Work OS handler is unavailable: {handler}")
+        work_action = str(action_value.get("work_os_action") or "")
+        command = [
+            sys.executable,
+            str(handler),
+            "callback",
+            "--action",
+            work_action,
+            "--chat-id",
+            chat_id,
+        ]
+        item_id = str(action_value.get("work_item_id") or "")
+        duration = str(action_value.get("duration") or "1d")
+        if item_id:
+            command.extend(["--item-id", item_id])
+        if duration:
+            command.extend(["--duration", duration])
+        env = os.environ.copy()
+        env["HERMES_HOME"] = str(get_hermes_home())
+        completed = subprocess.run(
+            command,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=120,
+            env=env,
+        )
+        raw = completed.stdout.strip()
+        if completed.returncode != 0:
+            raise RuntimeError("Personal Work OS handler exited unsuccessfully")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Personal Work OS handler returned invalid JSON") from exc
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            raise RuntimeError("Personal Work OS handler rejected the card action")
+        return payload
+
+    async def _update_card_with_callback_token(self, token: str, card: Dict[str, Any]) -> None:
+        request = (
+            BaseRequest.builder()
+            .http_method(HttpMethod.POST)
+            .uri("/open-apis/interactive/v1/card/update")
+            .token_types({AccessTokenType.TENANT})
+            .body({"token": token, "card": card})
+            .build()
+        )
+        response = await self._run_blocking(self._client.request, request)
+        if response and getattr(response, "success", lambda: False)():
+            return
+        content = getattr(getattr(response, "raw", None), "content", None)
+        if content:
+            try:
+                payload = json.loads(content)
+                if payload.get("code") == 0:
+                    return
+            except (TypeError, json.JSONDecodeError):
+                pass
+        raise RuntimeError(
+            f"Feishu callback-card update failed: code={getattr(response, 'code', 'unknown')}"
+        )
+
     # =========================================================================
     # Per-chat serialization and typing indicator
     # =========================================================================
@@ -3321,6 +3488,7 @@ class FeishuAdapter(BasePlatformAdapter):
             logger.debug("[Feishu] Ignoring empty text message id=%s", message_id)
             return
 
+        clue_text = text
         if inbound_type != MessageType.COMMAND:
             hint = _build_mention_hint(mentions)
             if hint:
@@ -3335,6 +3503,19 @@ class FeishuAdapter(BasePlatformAdapter):
         )
         reply_to_text = await self._fetch_message_text(reply_to_message_id) if reply_to_message_id else None
 
+        if (
+            getattr(self, "_personal_clues_enabled", False)
+            and not is_bot
+            and inbound_type == MessageType.TEXT
+        ):
+            await self._observe_personal_clue(
+                message=message,
+                sender_id=sender_id,
+                message_id=message_id,
+                thread_id=thread_id,
+                text=clue_text,
+            )
+
         sender_primary = (
             getattr(sender_id, "open_id", None)
             or getattr(sender_id, "user_id", None)
@@ -3342,14 +3523,14 @@ class FeishuAdapter(BasePlatformAdapter):
             or "<unknown>"
         )
         logger.info(
-            "[Feishu] Inbound %s message received: id=%s type=%s chat_id=%s sender=%s:%s text=%r media=%d",
+            "[Feishu] Inbound %s message received: id=%s type=%s chat_id=%s sender=%s:%s text_chars=%d media=%d",
             "dm" if chat_type == "p2p" else "group",
             message_id,
             inbound_type.value,
             getattr(message, "chat_id", "") or "",
             "bot" if is_bot else "user",
             sender_primary,
-            text[:120],
+            len(text),
             len(media_urls),
         )
 
@@ -3377,9 +3558,91 @@ class FeishuAdapter(BasePlatformAdapter):
             reply_to_message_id=reply_to_message_id,
             reply_to_text=reply_to_text,
             channel_prompt=self._resolve_channel_prompt(chat_id, thread_id or None),
+            metadata=(
+                {"redact_log_content": True}
+                if getattr(self, "_personal_clues_enabled", False)
+                else {}
+            ),
             timestamp=datetime.now(),
         )
         await self._dispatch_inbound_event(normalized)
+
+    def _get_personal_clue_store(self) -> Any:
+        store = getattr(self, "_personal_clue_store", None)
+        if store is None:
+            from agent.feishu_clues.review import ClueStore
+
+            store = ClueStore(
+                get_hermes_home() / "state" / "personal-work-os.db"
+            )
+            self._personal_clue_store = store
+        return store
+
+    @staticmethod
+    def _personal_clue_source_time(message: Any) -> tuple[str, str] | None:
+        raw = str(getattr(message, "create_time", "") or "").strip()
+        try:
+            milliseconds = int(raw)
+            if milliseconds <= 0:
+                return None
+            created = datetime.fromtimestamp(milliseconds / 1000, tz=timezone.utc)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        return created.isoformat(), created.date().isoformat()
+
+    def _observe_personal_clue_sync(
+        self,
+        payload: Dict[str, Any],
+        source_time: str,
+        window: str,
+        cursor: str,
+    ) -> Any:
+        return self._get_personal_clue_store().observe_message(
+            payload,
+            lane="realtime",
+            window=window,
+            cursor=cursor,
+            source_time=source_time,
+        )
+
+    async def _observe_personal_clue(
+        self,
+        *,
+        message: Any,
+        sender_id: Any,
+        message_id: str,
+        thread_id: str | None,
+        text: str,
+    ) -> None:
+        source = self._personal_clue_source_time(message)
+        actor = str(getattr(sender_id, "open_id", "") or "").strip()
+        chat_id = str(getattr(message, "chat_id", "") or "").strip()
+        if source is None or not actor or not chat_id:
+            logger.warning(
+                "[Feishu] Personal clue observation skipped: incomplete typed source metadata"
+            )
+            return
+        source_time, window = source
+        payload = {
+            "message_id": message_id,
+            "chat_id": chat_id,
+            "thread_id": thread_id,
+            "actor": actor,
+            "text": text,
+        }
+        try:
+            await self._run_blocking(
+                self._observe_personal_clue_sync,
+                payload,
+                source_time,
+                window,
+                message_id,
+            )
+        except Exception:
+            logger.warning(
+                "[Feishu] Personal clue observation failed; continuing normal dispatch",
+                exc_info=True,
+            )
 
     async def _dispatch_inbound_event(self, event: MessageEvent) -> None:
         """Apply Feishu-specific burst protection before entering the base adapter."""
@@ -4921,7 +5184,11 @@ class FeishuAdapter(BasePlatformAdapter):
         self._ws_client = FeishuWSClient(
             app_id=self._app_id,
             app_secret=self._app_secret,
-            log_level=lark.LogLevel.INFO,
+            # The official SDK includes the full WebSocket URL in INFO-level
+            # disconnect messages.  That URL contains short-lived access_key
+            # and ticket query parameters, so keep SDK transport logs at the
+            # same WARNING level as the regular Feishu API client below.
+            log_level=lark.LogLevel.WARNING,
             event_handler=self._event_handler,
             domain=domain,
             # Channel SDK signaling tag: without this UA tag the Feishu
@@ -5836,6 +6103,12 @@ def _apply_yaml_config(yaml_cfg: dict, feishu_cfg: dict) -> dict | None:
     """
     if "allow_bots" in feishu_cfg and not os.getenv("FEISHU_ALLOW_BOTS"):
         os.environ["FEISHU_ALLOW_BOTS"] = str(feishu_cfg["allow_bots"]).lower()
+    if "personal_clues_enabled" in feishu_cfg:
+        return {
+            "personal_clues_enabled": _to_boolean(
+                feishu_cfg["personal_clues_enabled"]
+            )
+        }
     return None
 
 

@@ -474,6 +474,20 @@ def _redact_gateway_user_facing_secrets(text: str) -> str:
     return redacted
 
 
+def _inbound_message_log_previews(event: Any) -> tuple[str, str]:
+    """Return bounded log previews, honoring adapter-requested content privacy."""
+
+    text = str(getattr(event, "text", "") or "")
+    reply = str(getattr(event, "reply_to_text", "") or "")
+    metadata = getattr(event, "metadata", None) or {}
+    if metadata.get("redact_log_content") is True:
+        return (
+            f"<redacted:{len(text)} chars>" if text else "",
+            f"<redacted:{len(reply)} chars>" if reply else "",
+        )
+    return text[:80].replace("\n", " "), reply[:80].replace("\n", " ")
+
+
 def _redact_approval_command(cmd: "str | None") -> str:
     """Redact credentials from a command before it goes into an approval prompt.
 
@@ -16150,9 +16164,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """Inner handler that runs under the _running_agents sentinel guard."""
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
-        _msg_preview = (event.text or "")[:80].replace("\n", " ")
+        _msg_preview, _reply_txt = _inbound_message_log_previews(event)
         _reply_id = getattr(event, "reply_to_message_id", None)
-        _reply_txt = (getattr(event, "reply_to_text", None) or "")[:80].replace("\n", " ")
         logger.info(
             "inbound message: platform=%s user=%s chat=%s msg=%r reply_to_id=%s reply_to_text=%r",
             _platform_name, source.user_name or source.user_id or "unknown",

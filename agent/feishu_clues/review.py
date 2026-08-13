@@ -11,7 +11,13 @@ from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
-from agent.feishu_clues.adapter import ClueAction, ClueDraft, CluePriority, ClueStatus
+from agent.feishu_clues.adapter import (
+    ClueAction,
+    ClueDraft,
+    CluePriority,
+    ClueStatus,
+    extract_clue,
+)
 
 
 class ReviewAction(str, Enum):
@@ -73,6 +79,12 @@ class ReviewResult:
     version: int
 
 
+@dataclass(frozen=True, slots=True)
+class ClueObservation:
+    clue: StoredClue | None
+    duplicate: bool
+
+
 class ClueStore:
     def __init__(self, path: Path | str):
         self.path = Path(path)
@@ -128,6 +140,20 @@ class ClueStore:
                     payload_json TEXT NOT NULL,
                     status TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS clue_observation (
+                    message_id TEXT PRIMARY KEY,
+                    lane TEXT NOT NULL,
+                    window TEXT NOT NULL,
+                    is_clue INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS clue_checkpoint (
+                    lane TEXT NOT NULL,
+                    window TEXT NOT NULL,
+                    last_cursor TEXT NOT NULL,
+                    message_count INTEGER NOT NULL,
+                    clue_count INTEGER NOT NULL,
+                    PRIMARY KEY (lane, window)
+                );
                 """
             )
 
@@ -135,34 +161,127 @@ class ClueStore:
         if lane not in {"realtime", "search"}:
             raise ValueError("unsupported clue lane")
         clue_id = f"clue_{hashlib.sha256(draft.message_id.encode()).hexdigest()[:20]}"
-        values = _draft_values(draft)
         with self._connect() as connection:
+            self._insert_clue(connection, draft, lane=lane, source_time=source_time)
+        return self.get(clue_id)
+
+    def _insert_clue(
+        self,
+        connection: sqlite3.Connection,
+        draft: ClueDraft,
+        *,
+        lane: str,
+        source_time: str,
+    ) -> str:
+        clue_id = f"clue_{hashlib.sha256(draft.message_id.encode()).hexdigest()[:20]}"
+        values = _draft_values(draft)
+        connection.execute(
+            """INSERT OR IGNORE INTO clues(
+                clue_id, version, message_id, chat_id, thread_id, lane, source_time,
+                project, actor, action, object_ref, status, priority, due,
+                confidence, review_state
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                clue_id,
+                1,
+                draft.message_id,
+                draft.chat_id,
+                draft.thread_id,
+                lane,
+                source_time,
+                values["project"],
+                values["actor"],
+                values["action"],
+                values["object_ref"],
+                values["status"],
+                values["priority"],
+                values["due"],
+                draft.confidence,
+                "pending_confirmation" if draft.requires_confirmation else "pending_review",
+            ),
+        )
+        return clue_id
+
+    def observe_message(
+        self,
+        message: Mapping[str, Any],
+        *,
+        lane: str,
+        window: str,
+        cursor: str,
+        source_time: str,
+    ) -> ClueObservation:
+        if lane not in {"realtime", "search"}:
+            raise ValueError("unsupported clue lane")
+        message_id = str(message.get("message_id") or "")
+        draft = extract_clue(message)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            duplicate = connection.execute(
+                "SELECT 1 FROM clue_observation WHERE message_id=?", (message_id,)
+            ).fetchone() is not None
+            clue_id: str | None = None
+            if not duplicate:
+                connection.execute(
+                    "INSERT INTO clue_observation VALUES (?,?,?,?)",
+                    (message_id, lane, window, int(draft is not None)),
+                )
+                if draft is not None:
+                    clue_id = self._insert_clue(
+                        connection, draft, lane=lane, source_time=source_time
+                    )
+            elif draft is not None:
+                existing = connection.execute(
+                    "SELECT clue_id FROM clues WHERE message_id=?", (message_id,)
+                ).fetchone()
+                clue_id = str(existing["clue_id"]) if existing else None
+            counts = connection.execute(
+                """SELECT count(*) AS messages, sum(is_clue) AS clues
+                   FROM clue_observation WHERE lane=? AND window=?""",
+                (lane, window),
+            ).fetchone()
             connection.execute(
-                """INSERT OR IGNORE INTO clues(
-                    clue_id, version, message_id, chat_id, thread_id, lane, source_time,
-                    project, actor, action, object_ref, status, priority, due,
-                    confidence, review_state
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO clue_checkpoint VALUES (?,?,?,?,?)
+                   ON CONFLICT(lane, window) DO UPDATE SET
+                       last_cursor=excluded.last_cursor,
+                       message_count=excluded.message_count,
+                       clue_count=excluded.clue_count""",
                 (
-                    clue_id,
-                    1,
-                    draft.message_id,
-                    draft.chat_id,
-                    draft.thread_id,
                     lane,
-                    source_time,
-                    values["project"],
-                    values["actor"],
-                    values["action"],
-                    values["object_ref"],
-                    values["status"],
-                    values["priority"],
-                    values["due"],
-                    draft.confidence,
-                    "pending_confirmation" if draft.requires_confirmation else "pending_review",
+                    window,
+                    cursor,
+                    int(counts["messages"] or 0),
+                    int(counts["clues"] or 0),
                 ),
             )
-        return self.get(clue_id)
+            row = (
+                connection.execute("SELECT * FROM clues WHERE clue_id=?", (clue_id,)).fetchone()
+                if clue_id else None
+            )
+            connection.commit()
+        return ClueObservation(StoredClue(**dict(row)) if row else None, duplicate)
+
+    def coverage(self, lane: str, window: str) -> dict[str, Any]:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM clue_checkpoint WHERE lane=? AND window=?",
+                (lane, window),
+            ).fetchone()
+        if row is None:
+            return {
+                "lane": lane,
+                "window": window,
+                "last_cursor": "",
+                "message_count": 0,
+                "clue_count": 0,
+            }
+        return {
+            "lane": row["lane"],
+            "window": row["window"],
+            "last_cursor": row["last_cursor"],
+            "message_count": int(row["message_count"]),
+            "clue_count": int(row["clue_count"]),
+        }
 
     def get(self, clue_id: str) -> StoredClue:
         with self._connect() as connection:
