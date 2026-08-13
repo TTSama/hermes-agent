@@ -682,6 +682,13 @@ memory:
   # For exit/reset, only fires if the session had at least this many user turns.
   flush_min_turns: 6        # Min user turns to trigger flush on exit/reset (0 = disabled)
 
+  # Personal context packs (knowledge-bridge): OPT-IN, default off. Unlike
+  # memory_enabled/user_profile_enabled (curated, system prompt), this appends
+  # a read-only retrieval block to the current turn's USER message via the
+  # pre_llm_call hook. Requires BOTH gates: this flag AND
+  # `hermes plugins enable personal/hermes_context_pack`.
+  # context_pack_enabled: false
+
 # =============================================================================
 # Session Reset Policy (Messaging Platforms)
 # =============================================================================

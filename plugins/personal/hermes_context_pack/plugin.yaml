@@ -1,0 +1,6 @@
+name: hermes_context_pack
+version: "1.0.0"
+description: "Optional read-only personal context packs from the local knowledge-bridge index. Appends a labelled, untrusted-reference block to the current turn's user message via pre_llm_call. Double opt-in: enable the plugin AND set memory.context_pack_enabled: true. Fails closed - any retrieval error skips injection silently."
+author: TTSama
+hooks:
+  - pre_llm_call

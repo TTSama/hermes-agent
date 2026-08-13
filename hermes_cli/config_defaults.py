@@ -1659,6 +1659,15 @@ DEFAULT_CONFIG = {
         # "hindsight", "holographic", "retaindb", "byterover".
         # Only ONE external provider is allowed at a time.
         "provider": "",
+        # Personal context packs — OPT-IN, default off. Unlike memory_enabled/
+        # user_profile_enabled (curated stores in the system prompt), this is
+        # a read-only knowledge-bridge retrieval block appended to the current
+        # turn's USER message via the pre_llm_call hook (plugin
+        # personal/hermes_context_pack). Requires BOTH gates: this flag AND
+        # `hermes plugins enable personal/hermes_context_pack`. Ephemeral —
+        # never persisted, never in the cached system prompt; retrieval
+        # failures fail closed (no injection).
+        "context_pack_enabled": False,
     },
 
     # Subagent delegation — override the provider:model used by delegate_task
