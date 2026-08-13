@@ -85,6 +85,14 @@ def compose_user_api_content(
     return content + "\n\n" + "\n\n".join(injections)
 
 
+def compose_ephemeral_user_content(content: Any, context: str) -> Optional[str]:
+    """Append API-only context without creating a persistence sidecar."""
+
+    if not isinstance(content, str) or not context:
+        return None
+    return content + "\n\n" + context
+
+
 def substitute_api_content(api_msg: Dict[str, Any]) -> Optional[str]:
     """Pop the ``api_content`` sidecar and substitute it into ``content``.
 
@@ -321,6 +329,8 @@ class TurnContext:
     should_review_memory: bool = False
     # Context contributed by ``pre_llm_call`` plugins (appended to user message).
     plugin_user_context: str = ""
+    # Plugin context sent only on this turn and intentionally omitted from SessionDB.
+    ephemeral_plugin_user_context: str = ""
     # External-memory prefetch result, reused across loop iterations.
     ext_prefetch_cache: str = ""
     # Turn-start preflight already proved an immediate retry ineffective.
@@ -1050,6 +1060,7 @@ def build_turn_context(
 
     # Plugin hook: pre_llm_call (context injected into user message, not system prompt).
     plugin_user_context = ""
+    ephemeral_plugin_user_context = ""
     try:
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
         _pre_results = _invoke_hook(
@@ -1066,6 +1077,7 @@ def build_turn_context(
             sender_id=getattr(agent, "_user_id", None) or "",
         )
         _ctx_parts: list[str] = []
+        _ephemeral_ctx_parts: list[str] = []
         # Spill oversized per-hook context to disk so a runaway plugin
         # can't inflate every subsequent turn's prompt. Ported from
         # openai/codex PR #21069 ("Spill large hook outputs from context").
@@ -1080,13 +1092,15 @@ def build_turn_context(
             _spill_config_cached = None
         for r in _pre_results:
             _piece: str = ""
+            _persist = True
             if isinstance(r, dict) and r.get("context"):
                 _piece = str(r["context"])
+                _persist = r.get("persist") is not False
             elif isinstance(r, str) and r.strip():
                 _piece = r
             else:
                 continue
-            if _spill_if_oversized is not None:
+            if _persist and _spill_if_oversized is not None:
                 try:
                     _piece = _spill_if_oversized(
                         _piece,
@@ -1096,9 +1110,14 @@ def build_turn_context(
                     )
                 except Exception as _spill_exc:
                     logger.warning("hook context spill failed: %s", _spill_exc)
-            _ctx_parts.append(_piece)
+            if _persist:
+                _ctx_parts.append(_piece)
+            else:
+                _ephemeral_ctx_parts.append(_piece)
         if _ctx_parts:
             plugin_user_context = "\n\n".join(_ctx_parts)
+        if _ephemeral_ctx_parts:
+            ephemeral_plugin_user_context = "\n\n".join(_ephemeral_ctx_parts)
     except Exception as exc:
         logger.warning("pre_llm_call hook failed: %s", exc)
 
@@ -1262,6 +1281,7 @@ def build_turn_context(
         current_turn_user_idx=current_turn_user_idx,
         should_review_memory=should_review_memory,
         plugin_user_context=plugin_user_context,
+        ephemeral_plugin_user_context=ephemeral_plugin_user_context,
         ext_prefetch_cache=ext_prefetch_cache,
         preflight_compression_blocked=_preflight_compression_blocked,
     )

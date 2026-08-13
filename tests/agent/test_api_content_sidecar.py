@@ -30,7 +30,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent.memory_manager import build_memory_context_block
-from agent.turn_context import build_turn_context, compose_user_api_content
+from agent.turn_context import (
+    build_turn_context,
+    compose_ephemeral_user_content,
+    compose_user_api_content,
+)
 from hermes_state import SessionDB
 
 
@@ -47,6 +51,11 @@ class TestComposeUserApiContent:
         out = compose_user_api_content("hello", "likes tea", "PLUGIN-CTX")
         fenced = build_memory_context_block("likes tea")
         assert out == "hello" + "\n\n" + fenced + "\n\n" + "PLUGIN-CTX"
+
+    def test_ephemeral_context_is_composed_for_wire_without_sidecar(self):
+        assert compose_ephemeral_user_content("hello", "PRIVATE-CTX") == (
+            "hello\n\nPRIVATE-CTX"
+        )
 
 
 
@@ -269,6 +278,20 @@ class TestPrologueStamping:
         assert "api_content" not in ctx.messages[ctx.current_turn_user_idx]
         assert agent.api_content_at_persist is None
 
+    def test_non_persistable_plugin_context_never_enters_api_content(self):
+        agent = _FakeAgent()
+        with patch(
+            "hermes_cli.plugins.invoke_hook",
+            return_value=[{"context": "PRIVATE-CTX", "persist": False}],
+        ):
+            ctx = _build(agent)
+        msg = ctx.messages[ctx.current_turn_user_idx]
+        assert msg["content"] == "hello"
+        assert "api_content" not in msg
+        assert ctx.plugin_user_context == ""
+        assert ctx.ephemeral_plugin_user_context == "PRIVATE-CTX"
+        assert agent.api_content_at_persist is None
+
     def test_no_stamp_for_codex_app_server(self):
         """codex_app_server turns bypass the api_messages build, so the
         injected bytes are never sent — stamping would persist a lie."""
@@ -487,6 +510,26 @@ def _user_messages(req: dict) -> list:
 
 
 class TestWireInvariant:
+    def test_non_persistable_context_is_sent_but_absent_from_session_db(self, wire_env):
+        make_agent, handler, db, sid = wire_env
+        agent = make_agent()
+        with patch(
+            "hermes_cli.plugins.invoke_hook",
+            side_effect=lambda hook, **kw: (
+                [{"context": "PRIVATE-CTX", "persist": False}]
+                if hook == "pre_llm_call" else []
+            ),
+        ):
+            agent.run_conversation(
+                "private context question", conversation_history=[], task_id="t-private"
+            )
+
+        sent = _user_messages(_chat_requests(handler)[0])[0]["content"]
+        assert sent == "private context question\n\nPRIVATE-CTX"
+        user_rows = [row for row in db.get_messages(sid) if row["role"] == "user"]
+        assert user_rows[0]["content"] == "private context question"
+        assert user_rows[0]["api_content"] is None
+
     def test_injection_sent_stamped_and_stable_within_turn(self, wire_env):
         """The current turn's user message goes out with the injected context,
         the sidecar equals the sent bytes exactly, the field never reaches the

@@ -41,6 +41,7 @@ from agent.error_classifier import FailoverReason, classify_api_error
 from agent.turn_context import (
     _compression_warrants_another_preflight_pass,
     build_turn_context,
+    compose_ephemeral_user_content,
     compose_user_api_content,
     reanchor_current_turn_user_idx,
 )
@@ -1326,6 +1327,7 @@ def run_conversation(
     current_turn_user_idx = _ctx.current_turn_user_idx
     _should_review_memory = _ctx.should_review_memory
     _plugin_user_context = _ctx.plugin_user_context
+    _ephemeral_plugin_user_context = _ctx.ephemeral_plugin_user_context
     _ext_prefetch_cache = _ctx.ext_prefetch_cache
 
     # Commentary deduplication spans all provider continuations and tool calls
@@ -1618,6 +1620,12 @@ def run_conversation(
                     )
                     if _composed is not None:
                         api_msg["content"] = _composed
+                _with_ephemeral = compose_ephemeral_user_content(
+                    api_msg.get("content", ""),
+                    _ephemeral_plugin_user_context,
+                )
+                if _with_ephemeral is not None:
+                    api_msg["content"] = _with_ephemeral
             elif (
                 isinstance(_api_content, str)
                 and _api_content

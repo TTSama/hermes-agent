@@ -31,7 +31,12 @@ from bridge.vault_query import QueryRequest, hermes_context_pack
 payload = json.load(sys.stdin)
 result = hermes_context_pack(
     Path(payload["db_path"]),
-    QueryRequest(text=payload["text"]),
+    QueryRequest(
+        text=payload["text"],
+        projects=tuple(payload["project_ids"]),
+        sessions=((payload["session_id"],) if payload["session_id"] else ()),
+        tasks=((payload["task_id"],) if payload["task_id"] else ()),
+    ),
     byte_budget=payload["byte_budget"],
 )
 json.dump(result, sys.stdout, ensure_ascii=False, separators=(",", ":"))
@@ -75,6 +80,10 @@ class _ContextPack(BaseModel):
 
     schema_version: str
     status: str
+    reason_code: str | None = None
+    readiness_status: str | None = None
+    readiness_blocking_issues: StrictInt | None = None
+    filters: dict[str, object] = {}
     byte_budget: StrictInt
     bytes_used: StrictInt
     sections: tuple[_ContextSection, ...]
@@ -83,6 +92,10 @@ class _ContextPack(BaseModel):
 def get_hermes_context_pack(
     query: str,
     config: HermesContextPackConfig = HermesContextPackConfig(),
+    *,
+    project_ids: tuple[str, ...] = (),
+    session_id: str | None = None,
+    task_id: str | None = None,
 ) -> str:
     """Return a bounded user-message context block, or empty text on failure."""
 
@@ -96,6 +109,9 @@ def get_hermes_context_pack(
             "db_path": str(config.db_path),
             "text": query,
             "byte_budget": config.byte_budget,
+            "project_ids": list(project_ids),
+            "session_id": session_id,
+            "task_id": task_id,
         },
         ensure_ascii=False,
         separators=(",", ":"),

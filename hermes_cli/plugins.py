@@ -1920,13 +1920,15 @@ class PluginManager:
         context to inject into the current turn's user message::
 
             {"context": "recalled text..."}
+            {"context": "API-only text...", "persist": False}
             "recalled text..."          # plain string, equivalent
 
         Context is ALWAYS injected into the user message, never the
         system prompt.  This preserves the prompt cache prefix — the
-        system prompt stays identical across turns so cached tokens
-        are reused.  All injected context is ephemeral — never
-        persisted to session DB.
+        system prompt stays identical across turns. Dict results marked
+        ``persist: False`` are sent on the current API request but omitted
+        from the session DB sidecar; unmarked results retain the historical
+        replay behavior.
         """
         kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
         callbacks = self._hooks.get(hook_name, [])

@@ -37,6 +37,14 @@ def _result_json() -> str:
             "status": "degraded",
             "byte_budget": 4096,
             "bytes_used": 321,
+            "reason_code": "DEGRADED_READINESS",
+            "readiness_status": "partial",
+            "readiness_blocking_issues": 2,
+            "filters": {
+                "projects": ["project:knowledge"],
+                "sessions": ["session-1"],
+                "tasks": ["task-1"],
+            },
             "ignored": "must not be rendered",
             "sections": [
                 {
@@ -102,6 +110,9 @@ def test_enabled_uses_fixed_argv_and_json_stdin(tmp_path: Path) -> None:
         "db_path": str(config.db_path),
         "text": "query; $(unsafe)",
         "byte_budget": 4096,
+        "project_ids": [],
+        "session_id": None,
+        "task_id": None,
     }
     assert "build" not in call.args[0]
 
@@ -119,6 +130,26 @@ def test_enabled_renders_labelled_safe_context_block(tmp_path: Path) -> None:
     assert "Keep host wiring unchanged." in result
     assert "vault:03-Research/context.md" in result
     assert "must not be rendered" not in result
+    assert "DEGRADED_READINESS" in result
+    assert '"sessions":["session-1"]' in result
+
+
+def test_enabled_passes_exact_scope_filters_to_child(tmp_path: Path) -> None:
+    completed = subprocess.CompletedProcess([], 0, stdout=_result_json(), stderr="")
+    with patch("agent.hermes_context_pack.subprocess.run", return_value=completed) as run:
+        get_hermes_context_pack(
+            "current task",
+            _enabled_config(tmp_path),
+            project_ids=("project:knowledge",),
+            session_id="session-1",
+            task_id="task-1",
+        )
+
+    assert json.loads(run.call_args.kwargs["input"])["project_ids"] == [
+        "project:knowledge"
+    ]
+    assert json.loads(run.call_args.kwargs["input"])["session_id"] == "session-1"
+    assert json.loads(run.call_args.kwargs["input"])["task_id"] == "task-1"
 
 
 @pytest.mark.parametrize(

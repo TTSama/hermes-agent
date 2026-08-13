@@ -8,7 +8,8 @@ Double opt-in by design:
 2. The hook handler additionally requires ``memory.context_pack_enabled:
    true`` in ``~/.hermes/config.yaml`` before doing any work.
 
-When both gates are open, the handler returns ``{"context": <block>}`` per
+When both gates are open, the handler returns
+``{"context": <block>, "persist": false}`` per
 the sanctioned ``pre_llm_call`` contract (see ``PluginManager.invoke_hook``
 in ``hermes_cli/plugins.py``): the block is appended to the API copy of the
 current turn's user message only. It is never persisted, never injected into
@@ -67,7 +68,22 @@ def on_pre_llm_call(**kwargs: Any) -> Optional[dict]:
             get_hermes_context_pack,
         )
 
-        block = get_hermes_context_pack(query, HermesContextPackConfig(enabled=True))
+        raw_projects = kwargs.get("project_ids")
+        if isinstance(raw_projects, (list, tuple)):
+            project_ids = tuple(str(value) for value in raw_projects if value)
+        elif kwargs.get("project_id"):
+            project_ids = (str(kwargs["project_id"]),)
+        else:
+            project_ids = ()
+        session_id = kwargs.get("session_id")
+        task_id = kwargs.get("task_id")
+        block = get_hermes_context_pack(
+            query,
+            HermesContextPackConfig(enabled=True),
+            project_ids=project_ids,
+            session_id=str(session_id) if session_id else None,
+            task_id=str(task_id) if task_id else None,
+        )
     except Exception:
         logger.warning(
             "hermes_context_pack: adapter failed; skipping injection",
@@ -77,7 +93,7 @@ def on_pre_llm_call(**kwargs: Any) -> Optional[dict]:
 
     if not block:
         return None
-    return {"context": block}
+    return {"context": block, "persist": False}
 
 
 def register(ctx) -> None:

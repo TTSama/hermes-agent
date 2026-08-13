@@ -114,10 +114,35 @@ class TestInjection:
             return_value=_FAKE_BLOCK,
         ) as fake:
             result = mod.on_pre_llm_call(user_message="vault sync status?")
-        assert result == {"context": _FAKE_BLOCK}
+        assert result == {"context": _FAKE_BLOCK, "persist": False}
         query_arg, config_arg = fake.call_args.args
         assert query_arg == "vault sync status?"
         assert config_arg.enabled is True
+        assert fake.call_args.kwargs == {
+            "project_ids": (),
+            "session_id": None,
+            "task_id": None,
+        }
+
+    def test_scope_filters_are_forwarded_to_adapter(self, monkeypatch):
+        mod = _fresh_plugin()
+        _enable(monkeypatch, mod)
+        with patch(
+            "agent.hermes_context_pack.get_hermes_context_pack",
+            return_value=_FAKE_BLOCK,
+        ) as fake:
+            result = mod.on_pre_llm_call(
+                user_message="what is blocked?",
+                project_id="project:knowledge",
+                session_id="session-1",
+                task_id="task-1",
+            )
+        assert result == {"context": _FAKE_BLOCK, "persist": False}
+        assert fake.call_args.kwargs == {
+            "project_ids": ("project:knowledge",),
+            "session_id": "session-1",
+            "task_id": "task-1",
+        }
 
     def test_enabled_empty_pack_returns_none(self, monkeypatch):
         mod = _fresh_plugin()
