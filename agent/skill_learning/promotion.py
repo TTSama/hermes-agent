@@ -95,6 +95,8 @@ def promote(request: PromotionRequest, smoke: SmokeEvaluator) -> PromotionResult
     )
     if verdict != "eligible":
         raise EvaluationNotEligible(str(verdict))
+    if not smoke.run(request.candidate_dir):
+        raise SmokeEvaluationFailed(request.skill_name)
     target = request.repo / request.skill_relative_path
     tag = f"skill/{request.skill_name}/{request.approval.target_version}"
     if _tag_exists(request.repo, tag):
@@ -116,8 +118,6 @@ def promote(request: PromotionRequest, smoke: SmokeEvaluator) -> PromotionResult
             )
         commit = _git(request.repo, "rev-parse", "HEAD")
 
-    if not smoke.run(target):
-        raise SmokeEvaluationFailed(request.skill_name)
     if not _tag_exists(request.repo, tag):
         _git(request.repo, "tag", tag, commit)
     return PromotionResult(commit, tag)

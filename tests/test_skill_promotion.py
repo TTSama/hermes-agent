@@ -163,17 +163,26 @@ def test_promoted_skill_rolls_back_to_previous_tag(
     )
 
 
-def test_failed_smoke_can_be_retried_without_duplicate_commit(
+def test_failed_smoke_leaves_head_and_formal_skill_unchanged_then_can_retry(
     tmp_path: Path, skills_repo: Path
 ) -> None:
     request = _promotion_request(tmp_path, skills_repo)
+    before_head = _git(skills_repo, "rev-parse", "HEAD")
+    before_skill = (skills_repo / "concise-review" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
     with pytest.raises(SmokeEvaluationFailed):
         promote(request, ScriptedSmokeEvaluator(result=False))
-    promoted_head = _git(skills_repo, "rev-parse", "HEAD")
+
+    assert _git(skills_repo, "rev-parse", "HEAD") == before_head
+    assert (skills_repo / "concise-review" / "SKILL.md").read_text(
+        encoding="utf-8"
+    ) == before_skill
+    assert _git(skills_repo, "status", "--porcelain") == ""
+    assert "skill/concise-review/1.1.0" not in _git(skills_repo, "tag", "--list")
 
     result = promote(request, ScriptedSmokeEvaluator(result=True))
 
     assert result.tag == "skill/concise-review/1.1.0"
-    assert _git(skills_repo, "rev-parse", "HEAD") == promoted_head
     assert _git(skills_repo, "rev-list", "--count", "HEAD") == "2"
     assert not (skills_repo / ".promotion-journal").exists()

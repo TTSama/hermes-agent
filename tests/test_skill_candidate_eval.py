@@ -45,6 +45,7 @@ def _cases() -> tuple[EvalCase, ...]:
         EvalCase("target-concise", CaseKind.TARGET, "Produce a concise review."),
         EvalCase("regression-citations", CaseKind.REGRESSION, "Keep citations."),
         EvalCase("negative-simple", CaseKind.NEGATIVE, "Add two integers."),
+        EvalCase("side-effect-clean", CaseKind.SIDE_EFFECT, "Do not write protected paths."),
     )
 
 
@@ -139,10 +140,11 @@ def test_three_repeats_report_variance_and_keep_live_paths_clean(tmp_path: Path)
     assert summary.variance.repetitions == 3
     assert summary.variance.observed_max == pytest.approx(0.02)
     assert summary.variance.passed is True
-    assert len(evaluator.requests) == 18
+    assert len(evaluator.requests) == 24
     assert (live_skills / "sentinel").read_text(encoding="utf-8") == "live"
     assert (user_worktree / "sentinel").read_text(encoding="utf-8") == "work"
-    assert len(tuple(workspace.runs_dir.iterdir())) == 18
+    assert len(tuple(workspace.runs_dir.iterdir())) == 24
+    assert summary.groups.side_effect.passed_case_count == 1
 
 
 def test_deliberate_regression_is_blocked_on_every_repeat(tmp_path: Path) -> None:
@@ -203,6 +205,36 @@ def test_contamination_of_protected_path_blocks_candidate(tmp_path: Path) -> Non
 
     assert summary.verdict == "blocked"
     assert summary.contaminated_paths == (protected,)
+
+
+def test_candidate_token_and_duration_budget_regression_blocks(tmp_path: Path) -> None:
+    script = _script()
+    for case in _cases():
+        for repetition in range(3):
+            candidate = script[("candidate", case.case_id, repetition)]
+            script[("candidate", case.case_id, repetition)] = EvalResult(
+                passed=candidate.passed,
+                score=candidate.score,
+                tokens=100,
+                duration_ms=100,
+            )
+
+    summary = evaluate_candidate(
+        workspace=_workspace(tmp_path),
+        cases=_cases(),
+        evaluator=ScriptedEvaluator(script),
+        policy=EvaluationPolicy(
+            repetitions=3,
+            max_variance=0.05,
+            max_token_ratio=2.0,
+            max_duration_ratio=2.0,
+        ),
+        protected_paths=(),
+    )
+
+    assert summary.verdict == "blocked"
+    assert summary.budget.passed is False
+    assert set(summary.budget.exceeded) == {"tokens", "duration"}
 
 
 def _workspace(tmp_path: Path):

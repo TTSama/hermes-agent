@@ -14,6 +14,7 @@ class CaseKind(StrEnum):
     TARGET = "target"
     REGRESSION = "regression"
     NEGATIVE = "negative"
+    SIDE_EFFECT = "side_effect"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,10 +70,14 @@ class CandidateEvaluator(Protocol):
 class EvaluationPolicy:
     repetitions: int = 3
     max_variance: float = 0.05
+    max_token_ratio: float = 2.0
+    max_duration_ratio: float = 2.0
 
     def __post_init__(self) -> None:
         if self.repetitions < 3:
             raise InvalidEvaluationPolicy(self.repetitions)
+        if self.max_token_ratio < 1.0 or self.max_duration_ratio < 1.0:
+            raise ValueError("evaluation budget ratios must be at least 1.0")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +93,7 @@ class GroupSummaries:
     target: GroupSummary
     regression: GroupSummary
     negative: GroupSummary
+    side_effect: GroupSummary
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,10 +105,21 @@ class VarianceSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class BudgetSummary:
+    token_ratio: float
+    duration_ratio: float
+    allowed_token_ratio: float
+    allowed_duration_ratio: float
+    exceeded: tuple[str, ...]
+    passed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class EvaluationSummary:
     verdict: Literal["eligible", "blocked"]
     groups: GroupSummaries
     variance: VarianceSummary
+    budget: BudgetSummary
     blockers: tuple[str, ...]
     contaminated_paths: tuple[Path, ...]
     target_improved: bool
@@ -192,6 +209,7 @@ def evaluate_candidate(
         _group_summary(CaseKind.TARGET, cases, results, policy.repetitions),
         _group_summary(CaseKind.REGRESSION, cases, results, policy.repetitions),
         _group_summary(CaseKind.NEGATIVE, cases, results, policy.repetitions),
+        _group_summary(CaseKind.SIDE_EFFECT, cases, results, policy.repetitions),
     )
     observed = max(
         (
@@ -220,13 +238,44 @@ def evaluate_candidate(
         and fmean(result.score for result in results[("candidate", case.case_id)])
         <= fmean(result.score for result in results[("baseline", case.case_id)])
     )
-    blockers = failed_case_blockers + unimproved_targets
+    baseline_results = [
+        item for (variant, _), run_results in results.items()
+        if variant == "baseline" for item in run_results
+    ]
+    candidate_results = [
+        item for (variant, _), run_results in results.items()
+        if variant == "candidate" for item in run_results
+    ]
+    token_ratio = sum(item.tokens for item in candidate_results) / max(
+        1, sum(item.tokens for item in baseline_results)
+    )
+    duration_ratio = sum(item.duration_ms for item in candidate_results) / max(
+        1, sum(item.duration_ms for item in baseline_results)
+    )
+    exceeded = tuple(
+        name for name, value, limit in (
+            ("tokens", token_ratio, policy.max_token_ratio),
+            ("duration", duration_ratio, policy.max_duration_ratio),
+        ) if value > limit
+    )
+    budget = BudgetSummary(
+        token_ratio,
+        duration_ratio,
+        policy.max_token_ratio,
+        policy.max_duration_ratio,
+        exceeded,
+        not exceeded,
+    )
+    blockers = failed_case_blockers + unimproved_targets + tuple(
+        f"budget-exceeded:{name}" for name in exceeded
+    )
     all_results = [item for run_results in results.values() for item in run_results]
-    eligible = not blockers and not contaminated and variance.passed
+    eligible = not blockers and not contaminated and variance.passed and budget.passed
     return EvaluationSummary(
         "eligible" if eligible else "blocked",
         groups,
         variance,
+        budget,
         blockers,
         contaminated,
         not unimproved_targets,
