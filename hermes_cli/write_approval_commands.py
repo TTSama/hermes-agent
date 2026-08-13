@@ -38,12 +38,32 @@ def _fmt_pending_list(subsystem: str) -> str:
     for r in records:
         origin = r.get("origin", "foreground")
         tag = " [auto]" if origin == "background_review" else ""
+        candidate = r.get("candidate_id")
+        if candidate:
+            try:
+                from agent.skill_learning.staged_candidate import candidate_state
+
+                state = candidate_state(candidate)
+            except Exception:
+                state = r.get("candidate_state", "unknown")
+            tag += f" [candidate {candidate}:{state}]"
+        elif r.get("requires_candidate_promotion"):
+            tag += " [candidate error]"
         lines.append(f"  {r['id']}{tag}  {r.get('summary', '')}")
-    where = "/{s} approve <id>".format(s=subsystem)
     lines.append("")
-    lines.append(f"Apply: {where}   Reject: /{subsystem} reject <id>")
+    legacy_records = [r for r in records if not r.get("requires_candidate_promotion")]
+    if legacy_records:
+        where = "/{s} approve <id>".format(s=subsystem)
+        lines.append(f"Apply: {where}   Reject: /{subsystem} reject <id>")
+    else:
+        lines.append(f"Reject: /{subsystem} reject <id>")
     if subsystem == wa.SKILLS:
         lines.append("Review full diff: /skills diff <id>")
+        if any(r.get("requires_candidate_promotion") for r in records):
+            lines.append(
+                "Automatic candidates cannot be applied here: run hermes "
+                "skill-learning eval, then promote with a hash-bound human approval."
+            )
     return "\n".join(lines)
 
 
@@ -148,6 +168,26 @@ def _apply_one(subsystem: str, rec, memory_store):
             result = apply_memory_pending(payload, memory_store)
             return bool(result.get("success")), result.get("error", "")
         else:
+            if rec.get("requires_candidate_promotion"):
+                candidate_id = rec.get("candidate_id")
+                if candidate_id:
+                    try:
+                        from agent.skill_learning.staged_candidate import candidate_state
+
+                        state = candidate_state(candidate_id)
+                    except Exception:
+                        state = rec.get("candidate_state", "unknown")
+                    return False, (
+                        f"automatic candidate {candidate_id} is {state}; direct apply is "
+                        "disabled. Run `hermes skill-learning eval --candidate "
+                        f"{candidate_id} ...`, obtain the hash-bound human approval, "
+                        "then run `hermes skill-learning promote`."
+                    )
+                return False, (
+                    "automatic candidate generation did not complete; direct apply is "
+                    "disabled. Inspect the pending diff/error and reject it or let a "
+                    "later background review generate a valid candidate."
+                )
             from tools.skill_manager_tool import apply_skill_pending
             result = json.loads(apply_skill_pending(payload))
             return bool(result.get("success")), result.get("error", "")
@@ -162,12 +202,28 @@ def _reject(subsystem: str, rest: List[str]) -> str:
     if target.lower() == "all":
         n = 0
         for rec in wa.list_pending(subsystem):
+            _reject_linked_candidate(rec)
             if wa.discard_pending(subsystem, rec["id"]):
                 n += 1
         return f"Rejected {n} pending {subsystem} write(s)."
+    rec = wa.get_pending(subsystem, target)
+    if rec:
+        _reject_linked_candidate(rec)
     if wa.discard_pending(subsystem, target):
         return f"Rejected pending {subsystem} write '{target}'."
     return f"No pending {subsystem} write with id '{target}'."
+
+
+def _reject_linked_candidate(record) -> None:
+    candidate_id = record.get("candidate_id") if isinstance(record, dict) else None
+    if not candidate_id:
+        return
+    try:
+        from agent.skill_learning.staged_candidate import reject_candidate
+
+        reject_candidate(str(candidate_id))
+    except Exception:
+        pass
 
 
 def _diff(rest: List[str]) -> str:

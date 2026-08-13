@@ -129,6 +129,7 @@ def rollback_to_previous_tag(
     skill_name: str,
     skill_relative_path: Path,
     current_tag: str,
+    smoke: SmokeEvaluator | None = None,
 ) -> RollbackResult:
     tags = _git(
         repo,
@@ -142,7 +143,11 @@ def rollback_to_previous_tag(
         previous_tag = tags[index + 1]
     except (ValueError, IndexError) as error:
         raise PreviousTagNotFound(current_tag) from error
+    current_commit = _git(repo, "rev-parse", "HEAD")
     _git(repo, "checkout", previous_tag, "--", str(skill_relative_path))
+    if smoke is not None and not smoke.run(repo / skill_relative_path):
+        _git(repo, "checkout", current_commit, "--", str(skill_relative_path))
+        raise SmokeEvaluationFailed(skill_name)
     _git(repo, "commit", "-m", f"rollback {skill_name} to {previous_tag}", "--", str(skill_relative_path))
     return RollbackResult(_git(repo, "rev-parse", "HEAD"), previous_tag)
 

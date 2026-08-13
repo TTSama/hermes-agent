@@ -197,6 +197,52 @@ class TestFeishuUpdatePrompt:
         assert [a["value"]["hermes_update_prompt_action"] for a in actions] == ["y", "n"]
 
 
+class TestFeishuSkillApproval:
+    """Skill candidate approvals use Card 2.0 and an opaque callback id."""
+
+    @pytest.mark.asyncio
+    async def test_sends_hash_bound_skill_approval_card(self):
+        adapter = _make_adapter()
+        request = {
+            "action_id": "skill-approval-abc",
+            "skill_name": "concise-review",
+            "candidate_id": "auto-1234",
+            "candidate_hash": "a" * 64,
+            "eval_summary_hash": "b" * 64,
+            "target_release_version": "auto-20260814T120000Z-aaaaaaaa",
+        }
+        response = SimpleNamespace(
+            success=lambda: True,
+            data=SimpleNamespace(message_id="msg_skill_001"),
+        )
+
+        with patch.object(
+            adapter,
+            "_feishu_send_with_retry",
+            new_callable=AsyncMock,
+            return_value=response,
+        ) as mock_send:
+            result = await adapter.send_skill_approval_request("oc_12345", request)
+
+        assert result.success is True
+        card = json.loads(mock_send.call_args.kwargs["payload"])
+        assert card["schema"] == "2.0"
+        assert card["header"]["text_tag_list"][0]["text"]["content"] == "Pending"
+        buttons = card["body"]["elements"][2]["columns"]
+        values = [column["elements"][0]["behaviors"][0]["value"] for column in buttons]
+        assert values == [
+            {
+                "hermes_skill_approval_action": "approve",
+                "skill_approval_action_id": "skill-approval-abc",
+            },
+            {
+                "hermes_skill_approval_action": "reject",
+                "skill_approval_action_id": "skill-approval-abc",
+            },
+        ]
+        assert all(set(value) == {"hermes_skill_approval_action", "skill_approval_action_id"} for value in values)
+
+
 # ===========================================================================
 # _resolve_approval — approval state pop + gateway resolution
 # ===========================================================================
@@ -440,6 +486,81 @@ class TestCardActionCallbackResponse:
         assert response.card is None
         mock_submit.assert_not_called()
 
+    def test_skill_approval_callback_resolves_envelope_inline(self, _patch_callback_card_types):
+        adapter = _make_adapter()
+        adapter._loop = MagicMock()
+        adapter._loop.is_closed = MagicMock(return_value=False)
+        adapter._allowed_group_users = {"ou_owner"}
+        request = {
+            "action_id": "skill-approval-abc",
+            "state": "pending",
+            "chat_id": "oc_12345",
+            "bound_user_id": "ou_owner",
+            "skill_name": "concise-review",
+        }
+        resolved = {**request, "state": "approved"}
+        data = _make_card_action_data(
+            {
+                "hermes_skill_approval_action": "approve",
+                "skill_approval_action_id": "skill-approval-abc",
+            },
+            open_id="ou_owner",
+        )
+
+        with (
+            patch(
+                "agent.skill_learning.feishu_approval.load_approval_request",
+                return_value=request,
+            ),
+            patch(
+                "agent.skill_learning.feishu_approval.resolve_approval_request",
+                return_value=resolved,
+            ) as mock_resolve,
+        ):
+            response = adapter._on_card_action_trigger(data)
+
+        mock_resolve.assert_called_once_with(
+            action_id="skill-approval-abc",
+            decision="approve",
+            operator_open_id="ou_owner",
+            chat_id="oc_12345",
+        )
+        assert response.card.data["schema"] == "2.0"
+        assert response.card.data["header"]["template"] == "green"
+
+    def test_skill_approval_callback_rejects_other_operator(self, _patch_callback_card_types):
+        adapter = _make_adapter()
+        adapter._loop = MagicMock()
+        adapter._loop.is_closed = MagicMock(return_value=False)
+        adapter._allowed_group_users = {"ou_owner", "ou_other"}
+        request = {
+            "action_id": "skill-approval-abc",
+            "state": "pending",
+            "chat_id": "oc_12345",
+            "bound_user_id": "ou_owner",
+        }
+        data = _make_card_action_data(
+            {
+                "hermes_skill_approval_action": "approve",
+                "skill_approval_action_id": "skill-approval-abc",
+            },
+            open_id="ou_other",
+        )
+
+        with (
+            patch(
+                "agent.skill_learning.feishu_approval.load_approval_request",
+                return_value=request,
+            ),
+            patch(
+                "agent.skill_learning.feishu_approval.resolve_approval_request",
+            ) as mock_resolve,
+        ):
+            response = adapter._on_card_action_trigger(data)
+
+        assert response.card is None
+        mock_resolve.assert_not_called()
+
 
     def test_update_prompt_unauthorized_operator_returns_no_card(self, _patch_callback_card_types):
         adapter = _make_adapter()
@@ -507,4 +628,3 @@ class TestResolveUpdatePrompt:
 
         assert (tmp_path / ".hermes" / ".update_response").read_text() == "y"
         assert 1 not in adapter._update_prompt_state
-

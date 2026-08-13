@@ -112,7 +112,8 @@ def _pending_dir(subsystem: str) -> Path:
 
 
 def stage_write(subsystem: str, payload: Dict[str, Any],
-                *, summary: str, origin: str) -> Dict[str, Any]:
+                *, summary: str, origin: str,
+                requires_candidate_promotion: bool = False) -> Dict[str, Any]:
     """Persist a pending write and return a short record describing it.
 
     Args:
@@ -139,6 +140,8 @@ def stage_write(subsystem: str, payload: Dict[str, Any],
         "created_at": time.time(),
         "payload": payload,
     }
+    if requires_candidate_promotion:
+        record["requires_candidate_promotion"] = True
     try:
         d = _pending_dir(subsystem)
         d.mkdir(parents=True, exist_ok=True)
@@ -148,6 +151,26 @@ def stage_write(subsystem: str, payload: Dict[str, Any],
         os.replace(tmp, path)
     except Exception as e:  # pragma: no cover - disk failure path
         logger.error("Failed to stage pending %s write: %s", subsystem, e, exc_info=True)
+    return record
+
+
+def update_pending(subsystem: str, pending_id: str, **updates: Any) -> Optional[Dict[str, Any]]:
+    """Atomically attach candidate metadata to an existing pending record."""
+    path = _pending_dir(subsystem) / f"{pending_id}.json"
+    record = get_pending(subsystem, pending_id)
+    if record is None:
+        return None
+    record.update(updates)
+    try:
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(
+            json.dumps(record, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    except Exception as e:  # pragma: no cover
+        logger.error("Failed to update pending %s/%s: %s", subsystem, pending_id, e)
+        return None
     return record
 
 

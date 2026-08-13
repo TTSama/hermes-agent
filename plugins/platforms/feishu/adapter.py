@@ -2041,6 +2041,162 @@ class FeishuAdapter(BasePlatformAdapter):
     _EA_SMART_DENY_LINE = "\n\n**Smart DENY:** owner override applies to this one operation only."
     _EA_CMD_BUDGET = 3000
 
+    @staticmethod
+    def _build_skill_approval_card(request: Dict[str, Any]) -> Dict[str, Any]:
+        """Build the Card 2.0 review surface for one evaluated Skill candidate."""
+        action_id = str(request["action_id"])
+
+        def _button(label: str, decision: str, button_type: str) -> Dict[str, Any]:
+            return {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": label},
+                "type": button_type,
+                "width": "fill",
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": {
+                            "hermes_skill_approval_action": decision,
+                            "skill_approval_action_id": action_id,
+                        },
+                    }
+                ],
+            }
+
+        skill_name = str(request.get("skill_name") or "unknown")
+        candidate_id = str(request.get("candidate_id") or "unknown")
+        release = str(request.get("target_release_version") or "unknown")
+        candidate_hash = str(request.get("candidate_hash") or "")[:12]
+        summary_hash = str(request.get("eval_summary_hash") or "")[:12]
+        return {
+            "schema": "2.0",
+            "config": {
+                "update_multi": True,
+                "width_mode": "default",
+                "summary": {"content": f"Skill approval: {skill_name}"},
+            },
+            "header": {
+                "title": {"tag": "plain_text", "content": "Skill promotion approval"},
+                "subtitle": {"tag": "plain_text", "content": "Eligible evaluation · human decision required"},
+                "template": "blue",
+                "icon": {"tag": "standard_icon", "token": "approve_colorful"},
+                "text_tag_list": [
+                    {
+                        "tag": "text_tag",
+                        "text": {"tag": "plain_text", "content": "Pending"},
+                        "color": "yellow",
+                    }
+                ],
+            },
+            "body": {
+                "direction": "vertical",
+                "padding": "12px 12px 20px 12px",
+                "vertical_spacing": "12px",
+                "elements": [
+                    {
+                        "tag": "interactive_container",
+                        "width": "fill",
+                        "has_border": True,
+                        "border_color": "blue-100",
+                        "corner_radius": "8px",
+                        "background_style": "blue-50",
+                        "padding": "12px 12px 12px 12px",
+                        "vertical_spacing": "4px",
+                        "elements": [
+                            {
+                                "tag": "markdown",
+                                "content": f"**<font color='blue'>{skill_name}</font>**",
+                            },
+                            {
+                                "tag": "markdown",
+                                "content": (
+                                    f"Candidate `{candidate_id}`\n"
+                                    f"Release `{release}`"
+                                ),
+                                "text_size": "normal",
+                            },
+                        ],
+                    },
+                    {
+                        "tag": "interactive_container",
+                        "width": "fill",
+                        "has_border": True,
+                        "border_color": "grey-100",
+                        "corner_radius": "8px",
+                        "background_style": "grey-50",
+                        "padding": "12px 12px 12px 12px",
+                        "vertical_spacing": "4px",
+                        "elements": [
+                            {
+                                "tag": "markdown",
+                                "content": (
+                                    "**Evaluation passed**\n"
+                                    f"Candidate hash `{candidate_hash}`\n"
+                                    f"Summary hash `{summary_hash}`\n"
+                                    "Approval only creates a bound envelope; Git promotion remains explicit."
+                                ),
+                                "text_size": "normal",
+                            }
+                        ],
+                    },
+                    {
+                        "tag": "column_set",
+                        "flex_mode": "none",
+                        "horizontal_spacing": "12px",
+                        "columns": [
+                            {
+                                "tag": "column",
+                                "width": "weighted",
+                                "weight": 1,
+                                "elements": [_button("Approve", "approve", "primary_filled")],
+                            },
+                            {
+                                "tag": "column",
+                                "width": "weighted",
+                                "weight": 1,
+                                "elements": [_button("Reject", "reject", "danger")],
+                            },
+                        ],
+                    },
+                ],
+            },
+        }
+
+    async def send_skill_approval_request(
+        self,
+        chat_id: str,
+        request: Dict[str, Any],
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send a durable, hash-bound Skill candidate approval card."""
+        if not self._client:
+            return SendResult(success=False, error="Not connected")
+        action_id = str(request.get("action_id") or "")
+        try:
+            response = await self._feishu_send_with_retry(
+                chat_id=chat_id,
+                msg_type="interactive",
+                payload=json.dumps(self._build_skill_approval_card(request), ensure_ascii=False),
+                reply_to=None,
+                metadata=metadata,
+            )
+            result = self._finalize_send_result(response, "send_skill_approval_request failed")
+            if not result.success and action_id:
+                from agent.skill_learning.feishu_approval import mark_delivery_failed
+
+                mark_delivery_failed(action_id, error=result.error or "card delivery failed")
+            return result
+        except Exception as exc:
+            if action_id:
+                try:
+                    from agent.skill_learning.feishu_approval import mark_delivery_failed
+
+                    mark_delivery_failed(action_id, error=str(exc))
+                except Exception:
+                    logger.debug("[Feishu] Failed to record Skill approval delivery error", exc_info=True)
+            logger.warning("[Feishu] send_skill_approval_request failed: %s", exc)
+            return SendResult(success=False, error=str(exc))
+
     async def send_exec_approval(
         self, chat_id: str, command: str, session_key: str,
         description: str = "dangerous command",
@@ -2214,6 +2370,71 @@ class FeishuAdapter(BasePlatformAdapter):
             "elements": [
                 {"tag": "markdown", "content": f"Answered by **{user_name}**"},
             ],
+        }
+
+    @staticmethod
+    def _build_resolved_skill_approval_card(
+        *,
+        request: Dict[str, Any],
+        user_name: str,
+    ) -> Dict[str, Any]:
+        approved = request.get("state") == "approved"
+        label = "Approved" if approved else "Rejected"
+        color = "green" if approved else "red"
+        return {
+            "schema": "2.0",
+            "config": {
+                "update_multi": True,
+                "width_mode": "default",
+                "summary": {"content": f"Skill approval {label.lower()}"},
+            },
+            "header": {
+                "title": {"tag": "plain_text", "content": f"Skill promotion {label.lower()}"},
+                "subtitle": {
+                    "tag": "plain_text",
+                    "content": str(request.get("skill_name") or request.get("candidate_id") or "Skill"),
+                },
+                "template": color,
+                "icon": {"tag": "standard_icon", "token": "approve_colorful"},
+                "text_tag_list": [
+                    {
+                        "tag": "text_tag",
+                        "text": {"tag": "plain_text", "content": label},
+                        "color": color,
+                    }
+                ],
+            },
+            "body": {
+                "direction": "vertical",
+                "padding": "12px 12px 20px 12px",
+                "vertical_spacing": "12px",
+                "elements": [
+                    {
+                        "tag": "interactive_container",
+                        "width": "fill",
+                        "has_border": True,
+                        "border_color": f"{color}-100",
+                        "corner_radius": "8px",
+                        "background_style": f"{color}-50",
+                        "padding": "12px 12px 12px 12px",
+                        "elements": [
+                            {
+                                "tag": "markdown",
+                                "content": f"**{label}** by {user_name}",
+                            }
+                        ],
+                    },
+                    {
+                        "tag": "markdown",
+                        "content": (
+                            "The hash-bound approval envelope is ready. Run the explicit "
+                            "promotion command to write the formal Git repository."
+                            if approved
+                            else "The candidate and its linked pending write were rejected."
+                        ),
+                    },
+                ],
+            },
         }
 
     @staticmethod
@@ -2725,6 +2946,10 @@ class FeishuAdapter(BasePlatformAdapter):
             action_value.get("work_os_action")
             if isinstance(action_value, dict) else None
         )
+        skill_approval_action = (
+            action_value.get("hermes_skill_approval_action")
+            if isinstance(action_value, dict) else None
+        )
 
         if hermes_action:
             return self._handle_approval_card_action(event=event, action_value=action_value, loop=loop)
@@ -2733,6 +2958,11 @@ class FeishuAdapter(BasePlatformAdapter):
                 event=event,
                 action_value=action_value,
                 loop=loop,
+            )
+        if skill_approval_action:
+            return self._handle_skill_approval_card_action(
+                event=event,
+                action_value=action_value,
             )
         if work_os_action:
             self._submit_on_loop(loop, self._handle_work_os_card_action_event(data))
@@ -2825,6 +3055,79 @@ class FeishuAdapter(BasePlatformAdapter):
             card = CallBackCard()
             card.type = "raw"
             card.data = self._build_resolved_approval_card(choice=choice, user_name=user_name)
+            response.card = card
+        return response
+
+    def _handle_skill_approval_card_action(
+        self,
+        *,
+        event: Any,
+        action_value: Dict[str, Any],
+    ) -> Any:
+        """Resolve a Skill approval envelope without invoking the agent or Git."""
+        action_id = str(action_value.get("skill_approval_action_id") or "")
+        decision = str(action_value.get("hermes_skill_approval_action") or "")
+        if not action_id or decision not in {"approve", "reject"}:
+            logger.warning("[Feishu] Rejecting malformed Skill approval callback")
+            return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
+
+        from agent.skill_learning.feishu_approval import (
+            load_approval_request,
+            resolve_approval_request,
+        )
+
+        try:
+            request = load_approval_request(action_id)
+        except (OSError, ValueError, json.JSONDecodeError):
+            logger.warning("[Feishu] Unknown Skill approval request %s", action_id)
+            return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
+
+        context = getattr(event, "context", None)
+        callback_chat_id = str(getattr(context, "open_chat_id", "") or "")
+        operator = getattr(event, "operator", None)
+        open_id = str(getattr(operator, "open_id", "") or "")
+        sender_id = SimpleNamespace(
+            open_id=open_id,
+            user_id=str(getattr(operator, "user_id", "") or ""),
+            union_id=str(getattr(operator, "union_id", "") or ""),
+        )
+        expected_chat_id = str(request.get("chat_id") or "")
+        if (
+            not callback_chat_id
+            or callback_chat_id != expected_chat_id
+            or request.get("bound_user_id") != open_id
+            or not self._allow_group_message(sender_id, expected_chat_id, is_bot=False)
+            or not self._is_interactive_operator_authorized(open_id)
+        ):
+            logger.warning(
+                "[Feishu] Unauthorized Skill approval click for %s by %s",
+                action_id,
+                open_id or "<unknown>",
+            )
+            return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
+
+        try:
+            resolved = resolve_approval_request(
+                action_id=action_id,
+                decision=decision,
+                operator_open_id=open_id,
+                chat_id=callback_chat_id,
+            )
+        except (OSError, ValueError, PermissionError, json.JSONDecodeError) as exc:
+            logger.warning("[Feishu] Skill approval %s failed closed: %s", action_id, exc)
+            return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
+
+        user_name = self._get_cached_sender_name(open_id) or open_id
+        if P2CardActionTriggerResponse is None:
+            return None
+        response = P2CardActionTriggerResponse()
+        if CallBackCard is not None:
+            card = CallBackCard()
+            card.type = "raw"
+            card.data = self._build_resolved_skill_approval_card(
+                request=resolved,
+                user_name=user_name,
+            )
             response.card = card
         return response
 

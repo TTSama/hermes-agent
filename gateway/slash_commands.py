@@ -19,6 +19,7 @@ import asyncio
 import dataclasses
 import hashlib
 import inspect
+import json
 import logging
 import os
 import re
@@ -3467,8 +3468,8 @@ class GatewaySlashCommandsMixin:
                    "reject <id>, approval <on|off>.")
         return out
 
-    async def _handle_skills_command(self, event: MessageEvent) -> str:
-        """Handle /skills on the gateway — pending skill-write review only.
+    async def _handle_skills_command(self, event: MessageEvent) -> Optional[str]:
+        """Handle /skills pending-write review and Feishu candidate approval.
 
         The full skills hub (search/browse/install) stays CLI-only; this
         handler covers the write-approval review surface (pending / approve /
@@ -3508,6 +3509,65 @@ class GatewaySlashCommandsMixin:
             atomic_config_write(config_path, user_config)
             # New setting must take effect next message → drop cached agent.
             self._evict_cached_agent(session_key)
+
+        # Automatic Skill candidates use a separate P4 approval artifact. On
+        # Feishu, the legacy-looking command is the human request to display
+        # that hash-bound approval card; it never applies or promotes the
+        # staged write directly. Ordinary foreground pending writes continue
+        # through the established handler below.
+        if (
+            len(args) >= 2
+            and args[0].lower() in {"approve", "apply"}
+            and args[1].lower() != "all"
+        ):
+            from agent.skill_learning.feishu_approval import (
+                candidate_id_for_pending,
+                create_approval_request,
+            )
+
+            try:
+                candidate_id = candidate_id_for_pending(args[1])
+            except ValueError as exc:
+                return f"Cannot create Skill approval: {exc}."
+            if candidate_id is not None:
+                if event.source.platform != Platform.FEISHU:
+                    return (
+                        "Automatic candidate approval cards are currently available in Feishu. "
+                        "Evaluate the candidate, obtain its hash-bound approval there, then run "
+                        "`hermes skill-learning promote`."
+                    )
+                adapter = self._adapter_for_source(event.source)
+                send_approval = getattr(adapter, "send_skill_approval_request", None)
+                if not callable(send_approval):
+                    return "The active Feishu adapter cannot send Skill approval cards."
+
+                raw_event = getattr(getattr(event, "raw_message", None), "event", None)
+                sender = getattr(raw_event, "sender", None)
+                sender_id = getattr(sender, "sender_id", None)
+                bound_open_id = str(getattr(sender_id, "open_id", "") or "").strip()
+                if not bound_open_id:
+                    fallback_id = str(getattr(event.source, "user_id", "") or "").strip()
+                    if fallback_id.startswith("ou_"):
+                        bound_open_id = fallback_id
+                if not bound_open_id:
+                    return "Cannot bind the Skill approval card to a verified Feishu open_id."
+
+                try:
+                    request = create_approval_request(
+                        candidate_id=candidate_id,
+                        bound_user_id=bound_open_id,
+                        chat_id=str(event.source.chat_id or ""),
+                    )
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    return f"Cannot create Skill approval: {exc}."
+                result = await send_approval(
+                    str(event.source.chat_id or ""),
+                    request,
+                    metadata=self._thread_metadata_for_source(event.source),
+                )
+                if result.success:
+                    return None
+                return f"Failed to send Skill approval card: {result.error or 'unknown error'}"
 
         out = handle_pending_subcommand(
             wa.SKILLS, args, set_mode_fn=_set_approval,

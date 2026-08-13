@@ -163,6 +163,33 @@ def test_promoted_skill_rolls_back_to_previous_tag(
     )
 
 
+def test_rollback_smoke_failure_restores_current_skill_without_commit(
+    tmp_path: Path, skills_repo: Path
+) -> None:
+    promoted = promote(
+        _promotion_request(tmp_path, skills_repo), ScriptedSmokeEvaluator()
+    )
+    before_head = _git(skills_repo, "rev-parse", "HEAD")
+    before_skill = (skills_repo / "concise-review" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+
+    with pytest.raises(SmokeEvaluationFailed):
+        rollback_to_previous_tag(
+            repo=skills_repo,
+            skill_name="concise-review",
+            skill_relative_path=Path("concise-review"),
+            current_tag=promoted.tag,
+            smoke=ScriptedSmokeEvaluator(result=False),
+        )
+
+    assert _git(skills_repo, "rev-parse", "HEAD") == before_head
+    assert (skills_repo / "concise-review" / "SKILL.md").read_text(
+        encoding="utf-8"
+    ) == before_skill
+    assert _git(skills_repo, "status", "--porcelain") == ""
+
+
 def test_failed_smoke_leaves_head_and_formal_skill_unchanged_then_can_retry(
     tmp_path: Path, skills_repo: Path
 ) -> None:

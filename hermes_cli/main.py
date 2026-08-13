@@ -477,6 +477,7 @@ from hermes_cli.subcommands.tools import build_tools_parser
 from hermes_cli.subcommands.insights import build_insights_parser
 from hermes_cli.subcommands.monitoring import build_monitoring_parser
 from hermes_cli.subcommands.skills import build_skills_parser
+from hermes_cli.subcommands.skill_learning import build_skill_learning_parser
 from hermes_cli.subcommands.pairing import build_pairing_parser
 from hermes_cli.subcommands.plugins import build_plugins_parser
 from hermes_cli.subcommands.mcp import build_mcp_parser
@@ -11124,6 +11125,12 @@ def cmd_skills(args):
         skills_command(args)
 
 
+def cmd_skill_learning(args):
+    from hermes_cli.skill_learning import skill_learning_command
+
+    return skill_learning_command(args)
+
+
 def cmd_pairing(args):
     from hermes_cli.pairing import pairing_command
 
@@ -11572,6 +11579,12 @@ def main():
     # skills command  (parser built in hermes_cli/subcommands/skills.py)
     # =========================================================================
     build_skills_parser(subparsers, cmd_skills=cmd_skills)
+
+    # Explicit, isolated Skill candidate evaluation and promotion.
+    build_skill_learning_parser(
+        subparsers,
+        cmd_skill_learning=cmd_skill_learning,
+    )
 
     # =========================================================================
     # bundles command — skill bundles (alias /<name> for multiple skills)

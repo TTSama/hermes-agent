@@ -1430,10 +1430,63 @@ def _apply_skill_write_gate(action, name, **payload_kwargs):
         old_string=payload_kwargs.get("old_string") or "",
         new_string=payload_kwargs.get("new_string") or "",
     )
-    record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
+    origin = wa.current_origin()
+    automatic = origin == "background_review"
+    record = wa.stage_write(
+        wa.SKILLS,
+        payload,
+        summary=gist,
+        origin=origin,
+        requires_candidate_promotion=automatic,
+    )
+    candidate = None
+    candidate_error = None
+    if automatic:
+        try:
+            from agent.skill_learning.staged_candidate import (
+                materialize_background_candidate,
+            )
+
+            candidate = materialize_background_candidate(record)
+            wa.update_pending(
+                wa.SKILLS,
+                record["id"],
+                candidate_id=candidate["candidate_id"],
+                candidate_state=candidate["lifecycle_state"],
+            )
+        except Exception as error:
+            candidate_error = str(error)
+            wa.update_pending(
+                wa.SKILLS,
+                record["id"],
+                candidate_error=candidate_error,
+            )
+    if candidate_error:
+        return json.dumps(
+            {
+                "success": False,
+                "staged": True,
+                "pending_id": record["id"],
+                "gist": gist,
+                "candidate_error": candidate_error,
+                "error": (
+                    "Automatic candidate generation failed; the pending write "
+                    "remains locked from direct apply. " + candidate_error
+                ),
+            },
+            ensure_ascii=False,
+        )
+    message = decision.message
+    if candidate:
+        message = (
+            f"Automatic candidate {candidate['candidate_id']} created in draft state. "
+            "It must pass skill-learning eval and hash-bound approval before promote."
+        )
     return json.dumps(
         {"success": True, "staged": True, "pending_id": record["id"],
-         "gist": gist, "message": decision.message},
+         "candidate_id": candidate["candidate_id"] if candidate else None,
+         "candidate_state": candidate["lifecycle_state"] if candidate else None,
+         "gist": gist, "message": message},
         ensure_ascii=False,
     )
 
