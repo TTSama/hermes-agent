@@ -92,6 +92,19 @@ def _set_cron_session_title(session_db, session_id, base_title):
         return deduped
 
 
+def _configured_failure_notice(job: dict, error: str | None) -> str | None:
+    """Resolve an optional job-specific, operator-written recovery notice."""
+    notices = job.get("failure_notices")
+    if not isinstance(notices, dict):
+        return None
+    text = (error or "").casefold()
+    for pattern, notice in notices.items():
+        if isinstance(pattern, str) and pattern and pattern.casefold() in text:
+            if isinstance(notice, str) and notice.strip():
+                return notice.strip()
+    return None
+
+
 def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     """Return a compact one-line failure message for chat delivery.
 
@@ -3999,8 +4012,21 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
 
             # Deliver the final response to the origin/target chat.
             # If the agent responded with [SILENT], skip delivery (but
-            # output is already saved above).  Failed jobs always deliver.
-            deliver_content = final_response if success else _summarize_cron_failure_for_delivery(job, error)
+            # output is already saved above). Failed jobs may opt into
+            # coalescing repeated, operator-configured recovery notices.
+            failure_notice = None if success else _configured_failure_notice(job, error)
+            notice_key = None
+            if failure_notice:
+                recipients = sorted(
+                    (t["platform"].lower(), str(t["chat_id"]), str(t.get("thread_id") or ""))
+                    for t in _resolve_delivery_targets(job)
+                )
+                if recipients:
+                    notice_key = json.dumps([failure_notice, recipients], ensure_ascii=False)
+                repeated = notice_key is not None and notice_key == job.get("last_failure_notice")
+                deliver_content = "" if repeated else failure_notice
+            else:
+                deliver_content = final_response if success else _summarize_cron_failure_for_delivery(job, error)
             # Treat whitespace-only final responses the same as empty
             # responses: do not deliver a blank message, and let the
             # empty-response guard below mark the run as a soft failure.
@@ -4041,7 +4067,10 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
             error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
 
         if not _consume_interrupted_flag(job["id"]):
-            mark_job_run(job["id"], success, error, delivery_error=delivery_error)
+            notice_fields = {}
+            if job.get("failure_notices"):
+                notice_fields["failure_notice"] = notice_key if not delivery_error else None
+            mark_job_run(job["id"], success, error, delivery_error=delivery_error, **notice_fields)
         normalized_deliver = _normalize_deliver_value(job.get("deliver", "local"))
         if delivery_error:
             delivery_outcome = "failed"

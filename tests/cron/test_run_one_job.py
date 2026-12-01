@@ -109,3 +109,41 @@ def test_run_one_job_installs_secret_scope_under_multiplex(monkeypatch, tmp_path
     assert ss.current_secret_scope() is None
 
 
+
+
+def test_custom_failure_notice_delivered_once_until_recovery(monkeypatch):
+    error = "HTTP 401: login expired"
+    calls = _patch_pipeline(monkeypatch, success=False, error=error)
+    job = {"id": "digest", "deliver": "feishu:test", "failure_notices": {"http 401": "更新模型登录"}}
+    delivered = []
+    outcomes = iter(["send failed", None, None, None, None, None])
+
+    def deliver(_job, content, **kwargs):
+        delivered.append(content)
+        return next(outcomes)
+
+    def mark(_job_id, success, error, *, delivery_error=None, failure_notice=None):
+        job["last_failure_notice"] = failure_notice
+
+    monkeypatch.setattr(s, "_deliver_result", deliver)
+    monkeypatch.setattr(s, "mark_job_run", mark)
+    s.run_one_job(job)  # failed notification delivery must be retried
+    s.run_one_job(job)
+    s.run_one_job(job)  # same fault, operator already notified
+    assert delivered == ["更新模型登录"] * 2
+    assert sum(c[0] == "save" for c in calls) == 3
+
+    job["deliver"] = ["feishu:other"]
+    s.run_one_job(job)
+    assert delivered == ["更新模型登录"] * 3
+    job["deliver"] = []
+    s.run_one_job(job)
+    assert job["last_failure_notice"] is None
+    job["deliver"] = "feishu:test"
+
+    monkeypatch.setattr(s, "run_job", lambda *a, **kw: (True, "out", "report", None))
+    s.run_one_job(job)
+    assert job["last_failure_notice"] is None
+    monkeypatch.setattr(s, "run_job", lambda *a, **kw: (False, "out", "", error))
+    s.run_one_job(job)
+    assert delivered[-2:] == ["report", "更新模型登录"]
