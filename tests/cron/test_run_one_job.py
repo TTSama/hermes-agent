@@ -147,3 +147,25 @@ def test_custom_failure_notice_delivered_once_until_recovery(monkeypatch):
     monkeypatch.setattr(s, "run_job", lambda *a, **kw: (False, "out", "", error))
     s.run_one_job(job)
     assert delivered[-2:] == ["report", "更新模型登录"]
+
+
+def test_delivery_hook_only_for_delivered_success(monkeypatch):
+    from hermes_cli import lifecycle
+    _patch_pipeline(monkeypatch)
+    events = []
+    monkeypatch.setattr(lifecycle, "invoke_hook", lambda event, **kw: events.append((event, kw)))
+    job = {"id": "hook-example", "deliver": "feishu:test", "notify_delivery_hook": True}
+    monkeypatch.setattr(s, "_deliver_result", lambda *a, **kw: "send failed")
+    s.run_one_job(job)
+    assert not events
+    monkeypatch.setattr(s, "_deliver_result", lambda *a, **kw: None)
+    s.run_one_job({**job, "deliver":"local"})
+    monkeypatch.setattr(s, "run_job", lambda *a, **kw: (False, "out", "", "bad"))
+    s.run_one_job(job)
+    assert not events
+    monkeypatch.setattr(s, "run_job", lambda *a, **kw: (True, "out", "report", None))
+    s.run_one_job(job)
+    assert len(events) == 1
+    event, kwargs = events[0]
+    assert event == "on_cron_delivery" and kwargs["response_text"] == "report"
+    assert kwargs["target"] == "feishu:test" and kwargs["execution_id"]

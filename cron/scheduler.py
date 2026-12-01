@@ -4080,6 +4080,10 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
             delivery_outcome = "delivered"
         else:
             delivery_outcome = "suppressed"
+        if success and delivery_outcome == "delivered" and job.get("notify_delivery_hook"):
+            from hermes_cli.lifecycle import invoke_hook
+            invoke_hook("on_cron_delivery", job_id=job["id"], target=normalized_deliver,
+                        response_text=final_response, execution_id=execution_id)
         finish_execution(
             execution_id,
             success=success,
