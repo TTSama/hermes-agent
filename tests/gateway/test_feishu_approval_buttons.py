@@ -343,6 +343,23 @@ class TestPersonalWorkOSCardAction:
         mock_generic.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_orca_uses_event_message_id_and_leaves_original_card_to_worker(self):
+        adapter = _make_adapter()
+        adapter._allowed_group_users = {"ou_user1"}
+        value = {"work_os_action": "orca", "work_item_id": "wi_1",
+                 "orca_role": "BOFC排障", "_original_card_id": "untrusted"}
+        data = _make_card_action_data(value, token="tok_orca")
+        data.event.context.open_message_id = "om_original"
+        with (
+            patch.object(adapter, "_run_work_os_card_action", new_callable=AsyncMock,
+                         return_value={"ok": True, "original_card_update": True}) as submit,
+            patch.object(adapter, "_update_card_with_callback_token", new_callable=AsyncMock) as update,
+        ):
+            await adapter._handle_work_os_card_action_event(data)
+        submit.assert_awaited_once_with({**value, "_original_card_id": "om_original"}, "oc_12345")
+        update.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_applies_action_and_updates_original_card(self):
         adapter = _make_adapter()
         adapter._allowed_group_users = {"ou_user1"}

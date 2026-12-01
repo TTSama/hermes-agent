@@ -257,7 +257,7 @@ _APPROVAL_LABEL_MAP: Dict[str, str] = {
     "always": "Approved permanently",
     "deny": "Denied",
 }
-_WORK_OS_ACTIONS = frozenset({"start", "task", "snooze", "ignore", "done", "refresh"})
+_WORK_OS_ACTIONS = frozenset({"orca", "start", "task", "snooze", "ignore", "done", "refresh"})
 
 
 async def _read_limited_feishu_webhook_body(request: Any, max_bytes: int) -> bytes:
@@ -3449,7 +3449,14 @@ class FeishuAdapter(BasePlatformAdapter):
 
         state_applied = False
         try:
-            payload = await self._run_work_os_card_action(action_value, chat_id)
+            # The original message ID comes from the verified callback context.
+            message_id = str(getattr(context, "open_message_id", "") or "")
+            if work_action == "orca" and not message_id:
+                raise RuntimeError("Missing original Feishu card ID")
+            trusted_value = {**action_value, "_original_card_id": message_id}
+            payload = await self._run_work_os_card_action(trusted_value, chat_id)
+            if work_action == "orca" and payload.get("original_card_update") is True:
+                return
             card = payload.get("card") if isinstance(payload, dict) else None
             if not isinstance(card, dict):
                 raise RuntimeError("Personal Work OS handler did not return a replacement card")
@@ -3511,6 +3518,12 @@ class FeishuAdapter(BasePlatformAdapter):
         ]
         item_id = str(action_value.get("work_item_id") or "")
         duration = str(action_value.get("duration") or "1d")
+        if work_action == "orca" and action_value.get("orca_role"):
+            command.extend(["--orca-role", str(action_value["orca_role"])])
+        if work_action == "orca" and action_value.get("orca_retry_token"):
+            command.extend(["--orca-retry-token", str(action_value["orca_retry_token"])])
+        if action_value.get("_original_card_id"):
+            command.extend(["--message-id", str(action_value["_original_card_id"])])
         if item_id:
             command.extend(["--item-id", item_id])
         if duration:
