@@ -257,7 +257,8 @@ _APPROVAL_LABEL_MAP: Dict[str, str] = {
     "always": "Approved permanently",
     "deny": "Denied",
 }
-_WORK_OS_ACTIONS = frozenset({"orca", "start", "task", "snooze", "ignore", "done", "refresh"})
+_WORK_OS_REPLY_ACTIONS = frozenset({"orca_reply", "reply_confirm", "reply_cancel"})
+_WORK_OS_ACTIONS = frozenset({"orca", "start", "task", "snooze", "ignore", "done", "refresh"}) | _WORK_OS_REPLY_ACTIONS
 
 
 async def _read_limited_feishu_webhook_body(request: Any, max_bytes: int) -> bytes:
@@ -3407,6 +3408,18 @@ class FeishuAdapter(BasePlatformAdapter):
         logger.info("[Feishu] Routing card action %r from %s in %s as synthetic command", action_tag, open_id, chat_id)
         await self._handle_message_with_guards(synthetic_event)
 
+    @staticmethod
+    def _work_os_owner_click(chat_id: str, open_id: str) -> bool:
+        # The personal bot and the user's CLI app have different open_id namespaces.
+        path = get_hermes_home() / "personal-work-os" / "config.json"
+        try:
+            config = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (isinstance(config, dict) and bool(chat_id and open_id)
+                and chat_id == config.get("personal_bot_chat_id")
+                and open_id == config.get("personal_bot_owner_open_id"))
+
     async def _handle_work_os_card_action_event(self, data: Any) -> None:
         """Apply Personal Work OS actions without sending them through the LLM.
 
@@ -3447,15 +3460,25 @@ class FeishuAdapter(BasePlatformAdapter):
             logger.warning("[Feishu] Unauthorized Work OS card click by %s", open_id)
             return
 
+        message_id = str(getattr(context, "open_message_id", "") or "")
+        if work_action in _WORK_OS_REPLY_ACTIONS:
+            if not message_id or not self._work_os_owner_click(chat_id, open_id):
+                logger.warning("[Feishu] Rejected reply action outside the card owner's private chat")
+                return
+            if work_action in {"reply_confirm", "reply_cancel"} and not action_value.get("draft_token"):
+                logger.warning("[Feishu] Rejected reply action without a draft version")
+                return
+
         state_applied = False
         try:
             # The original message ID comes from the verified callback context.
-            message_id = str(getattr(context, "open_message_id", "") or "")
             if work_action == "orca" and not message_id:
                 raise RuntimeError("Missing original Feishu card ID")
             trusted_value = {**action_value, "_original_card_id": message_id}
+            if work_action in _WORK_OS_REPLY_ACTIONS:
+                trusted_value["_operator_open_id"] = open_id
             payload = await self._run_work_os_card_action(trusted_value, chat_id)
-            if work_action == "orca" and payload.get("original_card_update") is True:
+            if work_action in {"orca", "orca_reply"} and payload.get("original_card_update") is True:
                 return
             card = payload.get("card") if isinstance(payload, dict) else None
             if not isinstance(card, dict):
@@ -3464,6 +3487,16 @@ class FeishuAdapter(BasePlatformAdapter):
             try:
                 await self._update_card_with_callback_token(token, card)
             except Exception:
+                if work_action in _WORK_OS_REPLY_ACTIONS:
+                    # The confirmation can only be used on this exact private card.
+                    request = (BaseRequest.builder().http_method(HttpMethod.PATCH)
+                               .uri(f"/open-apis/im/v1/messages/{message_id}")
+                               .token_types({AccessTokenType.TENANT})
+                               .body({"content": json.dumps(card, ensure_ascii=False)}).build())
+                    response = await self._run_blocking(self._client.request, request)
+                    if not self._response_succeeded(response):
+                        raise RuntimeError("Personal Work OS original reply card update failed")
+                    return
                 logger.warning(
                     "[Feishu] Work OS state changed but callback-card update failed; posting refreshed card",
                     exc_info=True,
@@ -3518,7 +3551,13 @@ class FeishuAdapter(BasePlatformAdapter):
         ]
         item_id = str(action_value.get("work_item_id") or "")
         duration = str(action_value.get("duration") or "1d")
-        if work_action == "orca" and action_value.get("orca_role"):
+        if work_action in _WORK_OS_REPLY_ACTIONS:
+            command.extend(["--operator-open-id", str(action_value["_operator_open_id"])])
+            if work_action in {"reply_confirm", "reply_cancel"}:
+                command.extend(["--draft-token", str(action_value["draft_token"])])
+            elif action_value.get("reply_target"):
+                command.extend(["--reply-target", str(action_value["reply_target"])])
+        if work_action in {"orca", "orca_reply"} and action_value.get("orca_role"):
             command.extend(["--orca-role", str(action_value["orca_role"])])
         if work_action == "orca" and action_value.get("orca_retry_token"):
             command.extend(["--orca-retry-token", str(action_value["orca_retry_token"])])

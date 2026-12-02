@@ -359,6 +359,65 @@ class TestPersonalWorkOSCardAction:
         submit.assert_awaited_once_with({**value, "_original_card_id": "om_original"}, "oc_12345")
         update.assert_not_awaited()
 
+    @pytest.mark.parametrize("action", ["orca_reply", "reply_confirm", "reply_cancel"])
+    @pytest.mark.asyncio
+    async def test_user_reply_actions_use_private_card_and_verified_operator(self, action, tmp_path, monkeypatch):
+        adapter = _make_adapter()
+        directory = tmp_path / "personal-work-os"
+        directory.mkdir()
+        (directory / "config.json").write_text(json.dumps({
+            "personal_bot_chat_id": "oc_12345", "personal_bot_owner_open_id": "ou_user1",
+            "work_user_open_id": "ou_other_app_user",
+        }))
+        monkeypatch.setattr(feishu_module, "get_hermes_home", lambda: tmp_path)
+        adapter._group_policy = adapter._default_group_policy = "open"
+        value = {"work_os_action": action, "work_item_id": "wi_1", "draft_token": "version1",
+                 "_original_card_id": "om_unsafe", "_operator_open_id": "ou_unsafe"}
+        card = {"schema": "2.0", "body": {"elements": []}}
+        with (patch.object(adapter, "_run_work_os_card_action", new_callable=AsyncMock,
+                           return_value={"ok": True, "card": card}) as run,
+              patch.object(adapter, "_update_card_with_callback_token", new_callable=AsyncMock) as update):
+            rejected_inputs = [
+                ("oc_other", "ou_user1", "om_real", "v"),
+                ("oc_12345", "ou_intruder", "om_real", "v"),
+                ("oc_12345", "ou_user1", "", "v"),
+            ]
+            if action != "orca_reply":
+                rejected_inputs.append(("oc_12345", "ou_user1", "om_real", ""))
+            for i, (room, sender, mid, draft) in enumerate(rejected_inputs):
+                rejected = _make_card_action_data({**value, "draft_token": draft}, room, sender, f"bad_{i}")
+                rejected.event.context.open_message_id = mid
+                await adapter._handle_work_os_card_action_event(rejected)
+            run.assert_not_awaited()
+            event = _make_card_action_data(value, token="allowed")
+            event.event.context.open_message_id = "om_real"
+            await adapter._handle_work_os_card_action_event(event)
+            run.assert_awaited_once_with({**value, "_original_card_id": "om_real",
+                                         "_operator_open_id": "ou_user1"}, "oc_12345")
+            update.assert_awaited_once_with("allowed", card)
+
+    @pytest.mark.parametrize("action,extras", [
+        ("orca_reply", {"--reply-target": "om_target", "--orca-role": "BOFC排障"}),
+        ("reply_confirm", {"--draft-token": "version1"}),
+        ("reply_cancel", {"--draft-token": "version1"}),
+    ])
+    def test_reply_handler_cli_receives_bound_ids(self, action, extras, tmp_path):
+        adapter = _make_adapter()
+        handler = tmp_path / "work_os.py"
+        handler.touch()
+        adapter.config.extra["work_os_handler"] = str(handler)
+        value = {"work_os_action": action, "work_item_id": "wi_1", "draft_token": "version1",
+                 "_original_card_id": "om_real", "_operator_open_id": "ou_user1",
+                 "reply_target": "om_target", "orca_role": "BOFC排障", "text": "never use callback text"}
+        with patch.object(feishu_module.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0, stdout='{"ok":true}')) as run:
+            adapter._run_work_os_card_action_sync(value, "oc_12345")
+        args = run.call_args.args[0]
+        options = dict(zip(args[3::2], args[4::2]))
+        assert options == {"--action": action, "--chat-id": "oc_12345", "--item-id": "wi_1",
+                           "--duration": "1d", "--operator-open-id": "ou_user1",
+                           "--message-id": "om_real", **extras}
+
     @pytest.mark.asyncio
     async def test_applies_action_and_updates_original_card(self):
         adapter = _make_adapter()
